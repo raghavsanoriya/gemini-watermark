@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { createWatermarkEngine } from '@pilio/gemini-watermark-remover';
 import { cleanImageData } from './pipeline';
-import { isGeminiPlacement, locateMarkByTemplate, removeMarkByTemplateSearch } from './template-search';
+import { isGeminiPlacement, locateMarkAnywhereByTemplate, locateMarkByTemplate, removeMarkByTemplateSearch } from './template-search';
 
-/** Textured image, 1536x2752 by default (a common Gemini 9:16 size), with an optional mark. */
-async function scene(mark?: { size: number; marginRight: number; marginBottom: number; gain: number }, width = 1536, height = 2752) {
+type TestMark = { size: number; marginRight: number; marginBottom: number; gain: number };
+
+/** Textured image, 1536x2752 by default (a common Gemini 9:16 size), with optional marks. */
+async function scene(mark?: TestMark | TestMark[], width = 1536, height = 2752) {
   const data = new Uint8ClampedArray(width * height * 4);
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
@@ -17,19 +19,47 @@ async function scene(mark?: { size: number; marginRight: number; marginBottom: n
     }
   }
   const clean = new Uint8ClampedArray(data);
-  if (mark) {
-    const alpha = await (await createWatermarkEngine()).getAlphaMap(mark.size);
-    const left = width - mark.marginRight - mark.size;
-    const top = height - mark.marginBottom - mark.size;
-    for (let y = 0; y < mark.size; y += 1) {
-      for (let x = 0; x < mark.size; x += 1) {
-        const a = Math.min(1, alpha[y * mark.size + x] * mark.gain);
+  for (const item of mark ? (Array.isArray(mark) ? mark : [mark]) : []) {
+    const alpha = await (await createWatermarkEngine()).getAlphaMap(item.size);
+    const left = width - item.marginRight - item.size;
+    const top = height - item.marginBottom - item.size;
+    for (let y = 0; y < item.size; y += 1) {
+      for (let x = 0; x < item.size; x += 1) {
+        const a = Math.min(1, alpha[y * item.size + x] * item.gain);
         const index = ((top + y) * width + left + x) * 4;
         for (let channel = 0; channel < 3; channel += 1) data[index + channel] = Math.round(a * 255 + (1 - a) * data[index + channel]);
       }
     }
   }
   return { image: { width, height, data }, clean };
+}
+
+async function anywhereScene(positions = [{ x: 86, y: 104, width: 48, height: 48 }]) {
+  const width = 640;
+  const height = 480;
+  const size = 48;
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const index = (y * width + x) * 4;
+      const value = 92 + Math.sin(x * 0.13) * 14 + Math.cos(y * 0.09) * 11;
+      data[index] = value;
+      data[index + 1] = value - 5;
+      data[index + 2] = value - 9;
+      data[index + 3] = 255;
+    }
+  }
+  for (const position of positions) {
+    const alpha = await (await createWatermarkEngine()).getAlphaMap(size);
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const a = Math.min(1, alpha[y * size + x] * 0.8);
+        const index = ((position.y + y) * width + position.x + x) * 4;
+        for (let channel = 0; channel < 3; channel += 1) data[index + channel] = Math.round(a * 255 + (1 - a) * data[index + channel]);
+      }
+    }
+  }
+  return { image: { width, height, data }, positions };
 }
 
 describe('corner template search', () => {
@@ -112,4 +142,43 @@ describe('corner template search', () => {
     expect(isGeminiPlacement(1000, 1000, { x: 975, y: 900, width: 20, height: 20 })).toBe(false);
     expect(isGeminiPlacement(1000, 1000, { x: 900, y: 970, width: 20, height: 20 })).toBe(false);
   });
+
+  it('cleans two distinct marks from one image', async () => {
+    const marks: TestMark[] = [
+      { size: 48, marginRight: 40, marginBottom: 40, gain: 0.75 },
+      { size: 48, marginRight: 128, marginBottom: 40, gain: 0.75 },
+    ];
+    const { image } = await scene(marks);
+    const result = await cleanImageData(image);
+    const meta = result.meta as typeof result.meta & { markCount?: number; positions?: unknown[] };
+
+    expect(result.meta.applied).toBe(true);
+    expect(meta.markCount).toBe(2);
+    expect(meta.positions).toHaveLength(2);
+  }, 120_000);
+
+  it('finds a Gemini mark away from every corner', async () => {
+    const { image, positions } = await anywhereScene();
+    const [position] = positions;
+    const match = await locateMarkAnywhereByTemplate(image);
+
+    expect(match).not.toBeNull();
+    expect(Math.abs(match!.position.x - position.x)).toBeLessThanOrEqual(2);
+    expect(Math.abs(match!.position.y - position.y)).toBeLessThanOrEqual(2);
+    expect(Math.abs(match!.position.width - position.width)).toBeLessThanOrEqual(3);
+  }, 120_000);
+
+  it('cleans multiple Gemini marks spread across the picture', async () => {
+    const positions = [
+      { x: 86, y: 104, width: 48, height: 48 },
+      { x: 422, y: 286, width: 48, height: 48 },
+    ];
+    const { image } = await anywhereScene(positions);
+    const result = await cleanImageData(image);
+    const meta = result.meta as typeof result.meta & { markCount?: number; positions?: unknown[] };
+
+    expect(result.meta.applied).toBe(true);
+    expect(meta.markCount).toBe(2);
+    expect(meta.positions).toHaveLength(2);
+  }, 120_000);
 });

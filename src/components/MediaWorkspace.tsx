@@ -9,7 +9,7 @@ import {
   ImagePlus,
   RefreshCw,
   RotateCcw,
-  ShieldCheck,
+  ScanSearch,
   Sparkles,
   Square,
   Upload,
@@ -17,13 +17,10 @@ import {
   X,
 } from 'lucide-react';
 import { decodeHeicToPng, formatBytes, isAbortError, isHeic, needsVideoOverride, ProcessorError, validateMediaFile } from '@/lib/media';
-import { hasNothingToRemove, isMetadataFallback, removeMetadataOnly, removeWatermarkAndMetadata, scanFile } from '@/lib/metadata/clean';
-import type { MetadataReport } from '@/lib/metadata/scan';
 import { processImage } from '@/lib/processors/image';
 import { useRepairQuality } from '@/lib/quality-preference';
 import { processImageOnServer, SERVER_MAX_UPLOAD_BYTES, SERVER_MODE } from '@/lib/server-client';
 import type { MediaKind, ProcessingJob, ProcessorResult } from '@/types/media';
-import { MetadataPanel } from './MetadataPanel';
 
 const initialJob: ProcessingJob = { phase: 'idle', progress: 0, message: '' };
 
@@ -56,7 +53,6 @@ export function MediaWorkspace() {
   const [showWarning, setShowWarning] = useState(false);
   const [comparison, setComparison] = useState<'before' | 'after'>('after');
   const [target, setTarget] = useState<'device' | 'server'>('device');
-  const [metaBefore, setMetaBefore] = useState<MetadataReport | null>(null);
   const [quality, setQuality] = useRepairQuality();
   const serverAvailable = SERVER_MODE && kind === 'image' && !!file && file.size <= SERVER_MAX_UPLOAD_BYTES;
   const useServer = serverAvailable && target === 'server';
@@ -96,7 +92,6 @@ export function MediaWorkspace() {
     setDuration(null);
     setShowWarning(false);
     setComparison('after');
-    setMetaBefore(null);
     setJob(initialJob);
   };
 
@@ -105,8 +100,6 @@ export function MediaWorkspace() {
     setJob({ phase: 'validating', progress: 0, message: 'Checking file…' });
     try {
       const nextKind = validateMediaFile(picked);
-      // Scan the file as chosen: HEIC is converted below, which already leaves its metadata behind.
-      setMetaBefore(nextKind === 'image' ? await scanFile(picked).catch(() => null) : null);
       // Most browsers cannot preview HEIC, so decode it to PNG up front.
       if (isHeic(picked)) setJob({ phase: 'validating', progress: 0, message: 'Decoding HEIC photo locally…' });
       const next = isHeic(picked) ? await decodeHeicToPng(picked) : picked;
@@ -128,9 +121,10 @@ export function MediaWorkspace() {
     }
   };
 
-  const startProcessing = async (overrideLimits = false) => {
+  const startProcessing = async (overrideLimits = false, sourceOverride?: File, isRescan = false) => {
     if (!file || !kind) return;
-    if (kind === 'video' && needsVideoOverride(file.size, duration) && !overrideLimits) {
+    const sourceFile = sourceOverride ?? file;
+    if (kind === 'video' && needsVideoOverride(sourceFile.size, duration) && !overrideLimits) {
       setShowWarning(true);
       return;
     }
@@ -150,12 +144,12 @@ export function MediaWorkspace() {
         signal: controller.signal,
         onProgress: ({ phase, progress, message }: { phase: ProcessingJob['phase']; progress: number; message: string }) => setJob({ phase, progress, message }),
       };
-      // Images get the one-button clean: watermark and metadata together.
-      const processed = kind === 'image'
-        ? await removeWatermarkAndMetadata(file, processorOptions, processor, metaBefore)
-        : await processor(file, processorOptions);
-      const metadataOnly = isMetadataFallback(processed);
-      if (!processed.detection.applied && !metadataOnly) {
+      const processed = await processor(sourceFile, processorOptions);
+      if (!processed.detection.applied) {
+        if (isRescan && result) {
+          setJob({ phase: 'complete', progress: 1, message: 'Full-image scan complete. No additional Gemini marks were found.' });
+          return;
+        }
         const unsafeRemoval = processed.detection.repairMode === 'unchanged-unsafe';
         setJob({
           phase: 'failed',
@@ -167,18 +161,24 @@ export function MediaWorkspace() {
         });
         return;
       }
+      const previousCount = isRescan ? (result?.detection.markCount ?? 1) : 0;
       const url = createObjectUrl(processed.blob);
-      setResult({ ...processed, operation: processed.operation ?? 'watermark', url });
+      if (isRescan) revokeObjectUrl(result?.url);
+      setResult({
+        ...processed,
+        operation: 'watermark',
+        detection: {
+          ...processed.detection,
+          markCount: previousCount + (processed.detection.markCount ?? 1),
+        },
+        url,
+      });
       setComparison('after');
       const contentAware = processed.detection.repairMode?.startsWith('content-aware') || processed.detection.repairMode === 'bounded-texture';
       setJob({
         phase: 'complete',
         progress: 1,
-        message: metadataOnly
-          ? `${processed.detection.repairMode === 'unchanged-unsafe'
-            ? processed.detection.qualityWarning ?? 'The mark was left alone because removing it could damage this area.'
-            : 'No Gemini, Veo or Flow mark was found, so the picture is unchanged.'} Its hidden metadata was removed.`
-          : `${kind === 'image' ? (hasNothingToRemove(metaBefore) ? 'Watermark removed; the file had no hidden metadata.' : 'Watermark and metadata removed.') : 'Your cleaned video is ready.'}${processed.detection.repairMode === 'content-aware-lama' ? ' The best-quality AI fill was used.' : contentAware ? ' A safe local content-aware repair was used.' : ''}${processed.notice ? ` ${processed.notice}` : ''}`,
+        message: `${kind === 'image' ? 'Gemini mark removal complete.' : 'Your cleaned video is ready.'}${processed.detection.repairMode === 'content-aware-lama' ? ' The best-quality AI fill was used.' : contentAware ? ' A safe local content-aware repair was used.' : ''}${processed.notice ? ` ${processed.notice}` : ''}`,
       });
     } catch (error) {
       if (isAbortError(error)) {
@@ -196,25 +196,15 @@ export function MediaWorkspace() {
     }
   };
 
-  const startMetadataClean = async () => {
-    if (!file || kind !== 'image') return;
-    setShowWarning(false);
-    setJob({ phase: 'processing', progress: 0.3, message: 'Removing file metadata locally…' });
-    try {
-      const processed = await removeMetadataOnly(file, metaBefore);
-      revokeObjectUrl(result?.url);
-      const url = createObjectUrl(processed.blob);
-      setResult({ ...processed, url });
-      setComparison('after');
-      setJob({ phase: 'complete', progress: 1, message: 'Metadata removed. The picture itself is unchanged.' });
-    } catch (error) {
-      setJob({
-        phase: 'failed',
-        progress: 0,
-        message: error instanceof Error ? error.message : 'Metadata removal failed.',
-        errorCode: error instanceof ProcessorError ? error.code : 'processing-failed',
-      });
-    }
+  const scanResultAgain = () => {
+    if (!result || kind !== 'image') return;
+    const current = new File([result.blob], result.fileName, { type: result.mimeType });
+    void startProcessing(true, current, true);
+  };
+
+  const chooseAnother = () => {
+    reset();
+    requestAnimationFrame(() => inputRef.current?.click());
   };
 
   const download = () => {
@@ -274,9 +264,7 @@ export function MediaWorkspace() {
             )}
             {job.phase === 'complete' && (
               <div className="done"><Check size={16} />
-                {result?.operation === 'metadata'
-                  ? isMetadataFallback(result) ? 'No mark found, metadata removed locally' : 'Metadata removed locally'
-                  : `${kind === 'image' && !hasNothingToRemove(metaBefore) ? 'Watermark and metadata removed' : 'Visible mark repaired'} ${cleanedOnServer ? 'on the server' : 'locally'}${result?.detection.repairMode === 'content-aware-lama' ? ', with best-quality AI fill' : result?.detection.repairMode?.startsWith('content-aware') || result?.detection.repairMode === 'bounded-texture' ? ', with content-aware fill' : ''}`}
+                {`${result?.detection.markCount && result.detection.markCount > 1 ? `${result.detection.markCount} visible marks` : 'Visible mark'} repaired ${cleanedOnServer ? 'on the server' : 'locally'}${result?.detection.repairMode === 'content-aware-lama' ? ', with best-quality AI fill' : result?.detection.repairMode?.startsWith('content-aware') || result?.detection.repairMode === 'bounded-texture' ? ', with content-aware fill' : ''}`}
               </div>
             )}
             <button className="remove-file" aria-label="Remove selected file" onClick={reset}><X size={17} /></button>
@@ -284,7 +272,7 @@ export function MediaWorkspace() {
 
           <div className="file-actions">
             <div className="file-meta"><b>{file.name}</b><small>{formatBytes(file.size)}{duration ? `, ${duration.toFixed(1)} sec` : ''}, {where}</small></div>
-            {result?.detection.size && <div className="detection-chip"><Sparkles size={13} /> {result.detection.size}px calibrated mark</div>}
+            {result?.detection.size && <div className="detection-chip"><Sparkles size={13} /> {result.detection.markCount && result.detection.markCount > 1 ? `${result.detection.markCount} marks found` : `${result.detection.size}px calibrated mark`}</div>}
             {job.phase === 'ready' && SERVER_MODE && kind === 'image' && (
               <div className="target-toggle" role="radiogroup" aria-label="Where to process">
                 <button role="radio" aria-checked={!useServer} className={!useServer ? 'active' : ''} onClick={() => setTarget('device')}>This device</button>
@@ -297,8 +285,14 @@ export function MediaWorkspace() {
                 <span>Best quality <small>slower</small></span>
               </label>
             )}
-            {job.phase === 'ready' && <button className="process-btn" onClick={() => void startProcessing()}>{kind === 'video' ? <><Video size={17} /> Remove visible mark</> : <><Sparkles size={17} /> Remove watermark &amp; metadata</>}</button>}
-            {job.phase === 'complete' && <button className="process-btn" onClick={download}><Download size={17} /> Download {kind}</button>}
+            {job.phase === 'ready' && <button className="process-btn" onClick={() => void startProcessing()}>{kind === 'video' ? <Video size={17} /> : <Sparkles size={17} />} Remove visible mark</button>}
+            {job.phase === 'complete' && (
+              <div className="result-actions">
+                <button className="process-btn" onClick={download}><Download size={17} /> Download</button>
+                {kind === 'image' && <button className="process-btn secondary" onClick={scanResultAgain}><ScanSearch size={16} /> Scan result again</button>}
+                <button className="process-btn secondary" onClick={chooseAnother}><ImagePlus size={16} /> Clean another image</button>
+              </div>
+            )}
             {(job.phase === 'failed' || job.phase === 'cancelled') && <button className="process-btn secondary" onClick={() => void startProcessing(true)}><RefreshCw size={16} /> Try again</button>}
           </div>
 
@@ -309,18 +303,8 @@ export function MediaWorkspace() {
               <button onClick={() => void startProcessing(true)}>Process anyway</button>
             </div>
           )}
-          {kind === 'image' && (job.phase === 'ready' || job.phase === 'complete') && (
-            <MetadataPanel
-              before={metaBefore}
-              outcome={job.phase === 'complete' ? result?.metadata : undefined}
-              action={<button className="process-btn secondary meta-action" onClick={() => void startMetadataClean()}><ShieldCheck size={16} /> Remove metadata only</button>}
-            />
-          )}
           {(job.phase === 'failed' || job.phase === 'cancelled') && (
             <div className="inline-error" role="alert"><AlertTriangle size={16} /><span>{job.message}</span>
-              {kind === 'image' && (job.errorCode === 'no-watermark' || job.errorCode === 'unsafe-removal') && !hasNothingToRemove(metaBefore) && (
-                <button onClick={() => void startMetadataClean()}><ShieldCheck size={14} /> Remove metadata only</button>
-              )}
               <button onClick={reset}><RotateCcw size={14} /> Start over</button>
             </div>
           )}

@@ -60,8 +60,8 @@ export default function Home() {
       <section className="hero" id="top">
         <div className="container hero-grid">
           <div className="hero-copy">
-            <h1>Remove the mark. Keep the picture.</h1>
-            <p className="lead">Clean the visible Gemini, Veo and Flow corner mark and the hidden metadata, with one button, in your browser.</p>
+            <h1>Remove every Gemini mark. Keep the picture.</h1>
+            <p className="lead">Find and clean one or multiple visible Gemini marks anywhere in your picture.</p>
             <ul className="facts">
               <li><LockKeyhole size={16} aria-hidden="true" /> No sign-up</li>
               <li><ShieldCheck size={16} aria-hidden="true" /> {SERVER_MODE ? 'Free mode never uploads' : 'Files never upload'}</li>
@@ -80,7 +80,7 @@ export default function Home() {
         <div className="container">
           <div className="head-split">
             <h2>Only the mark changes.</h2>
-            <p className="lead">GemClean detects known visible Google AI marks and reverses their alpha blend. It does not crop the frame, blur a rectangle, or send your file to an AI service.</p>
+            <p className="lead">GemClean keeps the calibrated Gemini mark in memory, scans the full picture—including collages—and reverses each confirmed alpha blend. It does not crop the frame, blur a rectangle, or send your file to an AI service.</p>
           </div>
           <BeforeAfter />
           <p className="note">An openly licensed photo with the Gemini mark added at Gemini’s 1376 by 768 size, then cleaned by GemClean in this browser’s engine.</p>
@@ -130,8 +130,7 @@ export default function Home() {
               <tr><th scope="row">Video</th><td>MP4, MOV, WebM, MKV, MPG and MPEG, when your browser can decode them</td><td>MP4 with H.264</td></tr>
               <tr><th scope="row">Long video</th><td>Over 120 seconds or 500 MB asks before it starts</td><td>Depends on browser codec support and device memory</td></tr>
               {SERVER_MODE && <tr><th scope="row">Server mode</th><td>One image up to 4 MB, 20 every 10 minutes</td><td>A PNG in the same response, nothing stored</td></tr>}
-              <tr><th scope="row">Metadata</th><td>EXIF, GPS, XMP, IPTC, C2PA Content Credentials and AI prompts</td><td>Removed together with the mark, and the download is re-checked</td></tr>
-              <tr><th scope="row">Left alone</th><td>Invisible SynthID, which is woven into the pixels</td><td>Untouched: it is not file metadata and cannot be stripped</td></tr>
+              <tr><th scope="row">Multiple marks</th><td>Up to four visible marks in one image</td><td>Each detected region is repaired in a bounded pass</td></tr>
             </tbody>
           </table>
         </div>
@@ -155,10 +154,9 @@ export default function Home() {
           <div className="questions">
             <details open><summary>Does my file leave this device?</summary><p>{SERVER_MODE ? 'Not in the default free mode: decoding, detection, restoration, and export all happen locally in your browser. Only if you choose "Upload to server" is that one image sent to the GemClean server, where it is cleaned in memory and returned. Nothing is stored and no account is needed.' : 'No. Decoding, detection, restoration, and export all happen locally in your browser. There is no upload API.'}</p></details>
             <details><summary>Which formats can I use?</summary><p>Images: PNG, JPG, WebP, and HEIC. Videos: MP4, MOV, WebM, MKV, MPG, and MPEG when your browser can decode them. Video exports as MP4/H.264.</p></details>
-            <details><summary>Why was no mark detected?</summary><p>GemClean intentionally stops when it cannot confidently match a known Gemini, Veo, or Flow mark. This protects unrelated corner details from being changed.</p></details>
-            <details><summary>Does this remove SynthID?</summary><p>No. SynthID is hidden in the pixels themselves, not in the file&rsquo;s metadata. GemClean repairs the visible corner mark and removes file metadata such as C2PA Content Credentials, the IPTC &ldquo;made with AI&rdquo; label, EXIF, GPS, XMP and AI prompts.</p></details>
+            <details><summary>Can it clean more than one mark?</summary><p>Yes. GemClean scans the full picture and can clean up to four distinct visible Gemini marks in one run. You can also scan the cleaned result again before downloading.</p></details>
+            <details><summary>Why was no mark detected?</summary><p>GemClean intentionally stops when it cannot confidently match a visible Gemini mark. This protects unrelated image details from being changed.</p></details>
             <details><summary>What does &ldquo;Best quality&rdquo; do?</summary><p>When a leftover needs repainting, it uses the larger LaMa model instead of the standard one. It rebuilds hair, fabric edges and texture boundaries more faithfully, but a repaint can take up to a minute, and the 92 MB model downloads once, only the first time it is needed. Everything still runs on your device.</p></details>
-            <details><summary>What if my image has no mark?</summary><p>The picture is left exactly as it was, but its hidden metadata is still removed, so you always get a cleaned file when there was something to clean.</p></details>
           </div>
         </div>
       </section>

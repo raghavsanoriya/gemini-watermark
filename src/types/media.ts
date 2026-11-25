@@ -46,6 +46,8 @@ export interface WatermarkDetection {
   skipReason: string | null;
   size: number | null;
   position: { x: number; y: number; width: number; height: number } | null;
+  markCount?: number;
+  positions?: Array<{ x: number; y: number; width: number; height: number }>;
   repairMode?: ImageRepairMode | null;
   repairSafety?: RepairSafetyOutcome | null;
   qualityStatus?: string | null;

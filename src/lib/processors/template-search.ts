@@ -45,6 +45,9 @@ export function isGeminiPlacement(width: number, height: number, position: Posit
     && bottom <= position.width * MAX_MARGIN_RATIO;
 }
 const MAX_SIZE = 112;
+const ANYWHERE_COARSE_SCALE = 4;
+const ANYWHERE_SIZE_STEP = 8;
+const ANYWHERE_TOP_CANDIDATES = 24;
 
 interface Position { x: number; y: number; width: number; height: number }
 
@@ -52,6 +55,13 @@ export interface TemplateMatch {
   position: Position;
   score: number;
   edgeScore: number;
+}
+
+interface CoarseMatch {
+  x: number;
+  y: number;
+  size: number;
+  score: number;
 }
 
 let enginePromise: Promise<WatermarkEngine> | undefined;
@@ -154,6 +164,121 @@ function bestPosition(
 
 function downsampleTemplate(alpha: Float32Array, size: number): Float32Array {
   return downsample2(alpha, size, size).plane;
+}
+
+function quarterTemplate(alpha: Float32Array, size: number): { plane: Float32Array; size: number } {
+  const half = downsample2(alpha, size, size);
+  const quarter = downsample2(half.plane, half.width, half.height);
+  return { plane: quarter.plane, size: quarter.width };
+}
+
+function sparseTemplateSamples(template: Float32Array, count = 32): Array<{ index: number; value: number }> {
+  const { values } = centered(template);
+  const ranked = Array.from(values, (value, index) => ({ index, value }))
+    .sort((a, b) => Math.abs(b.value) - Math.abs(a.value));
+  const positive = ranked.filter((item) => item.value > 0).slice(0, Math.ceil(count * 0.7));
+  const negative = ranked.filter((item) => item.value < 0).slice(0, count - positive.length);
+  return [...positive, ...negative];
+}
+
+function addCoarseCandidate(candidates: CoarseMatch[], candidate: CoarseMatch) {
+  candidates.push(candidate);
+  candidates.sort((a, b) => b.score - a.score);
+  if (candidates.length > ANYWHERE_TOP_CANDIDATES * 4) candidates.length = ANYWHERE_TOP_CANDIDATES * 4;
+}
+
+function coarseMatchesAnywhere(image: PixelImageData, templates: Array<{ size: number; alpha: Float32Array }>): CoarseMatch[] {
+  const full = luminancePlane(image, 0, 0, image.width, image.height);
+  const half = downsample2(full, image.width, image.height);
+  const quarter = downsample2(half.plane, half.width, half.height);
+  const table = integrals(quarter.plane, quarter.width, quarter.height);
+  const candidates: CoarseMatch[] = [];
+
+  for (const { size, alpha } of templates) {
+    const template = quarterTemplate(alpha, size);
+    const samples = sparseTemplateSamples(template.plane);
+    const templateNorm = Math.sqrt(samples.reduce((sum, sample) => sum + sample.value ** 2, 0));
+    const n = template.size * template.size;
+    if (templateNorm === 0 || template.size < 4) continue;
+
+    for (let y = 0; y <= quarter.height - template.size; y += 1) {
+      for (let x = 0; x <= quarter.width - template.size; x += 1) {
+        const sum = table.sum(x, y, template.size);
+        const mean = sum / n;
+        const variance = table.sq(x, y, template.size) - (sum * sum) / n;
+        if (variance <= 1e-6) continue;
+        let dot = 0;
+        for (const sample of samples) {
+          const sx = sample.index % template.size;
+          const sy = Math.floor(sample.index / template.size);
+          dot += (quarter.plane[(y + sy) * quarter.width + x + sx] - mean) * sample.value;
+        }
+        const score = dot / (templateNorm * Math.sqrt(variance / n));
+        if (candidates.length < ANYWHERE_TOP_CANDIDATES * 4 || score > candidates[candidates.length - 1].score) {
+          addCoarseCandidate(candidates, {
+            x: x * ANYWHERE_COARSE_SCALE,
+            y: y * ANYWHERE_COARSE_SCALE,
+            size,
+            score,
+          });
+        }
+      }
+    }
+  }
+
+  const distinct: CoarseMatch[] = [];
+  for (const candidate of candidates) {
+    const centerX = candidate.x + candidate.size / 2;
+    const centerY = candidate.y + candidate.size / 2;
+    if (distinct.some((item) => Math.hypot(centerX - item.x - item.size / 2, centerY - item.y - item.size / 2) < Math.min(candidate.size, item.size) * 0.6)) continue;
+    distinct.push(candidate);
+    if (distinct.length >= ANYWHERE_TOP_CANDIDATES) break;
+  }
+  return distinct;
+}
+
+/** Finds the strongest calibrated Gemini mark anywhere in the image. */
+export async function locateMarkAnywhereByTemplate(image: PixelImageData): Promise<TemplateMatch | null> {
+  const engine = await getEngine();
+  const templates: Array<{ size: number; alpha: Float32Array }> = [];
+  for (let size = MIN_SIZE; size <= MAX_SIZE; size += ANYWHERE_SIZE_STEP) {
+    templates.push({ size, alpha: await engine.getAlphaMap(size) });
+  }
+  const coarse = coarseMatchesAnywhere(image, templates);
+  let best: TemplateMatch | null = null;
+
+  for (const candidate of coarse) {
+    const padding = 12;
+    const left = Math.max(0, candidate.x - padding);
+    const top = Math.max(0, candidate.y - padding);
+    const right = Math.min(image.width, candidate.x + candidate.size + padding);
+    const bottom = Math.min(image.height, candidate.y + candidate.size + padding);
+    const width = right - left;
+    const height = bottom - top;
+    const plane = luminancePlane(image, left, top, width, height);
+    const table = integrals(plane, width, height);
+
+    for (let size = Math.max(MIN_SIZE, candidate.size - 5); size <= Math.min(MAX_SIZE, candidate.size + 5); size += 1) {
+      const localX = candidate.x - left;
+      const localY = candidate.y - top;
+      const hit = bestPosition(
+        plane,
+        width,
+        height,
+        await engine.getAlphaMap(size),
+        size,
+        [localX - 6, localX + 6],
+        [localY - 6, localY + 6],
+        table,
+      );
+      if (hit.score < MIN_MATCH_SCORE) continue;
+      const position = { x: left + hit.x, y: top + hit.y, width: size, height: size };
+      const edges = edgeScore(image, await engine.getAlphaMap(size), position);
+      if (edges < MIN_EDGE_SCORE) continue;
+      if (!best || hit.score > best.score) best = { position, score: hit.score, edgeScore: edges };
+    }
+  }
+  return best;
 }
 
 /** Finds the best sparkle match in the bottom-right corner, or null when none is convincing. */
@@ -282,7 +407,10 @@ function shapeScore(image: PixelImageData, alpha: Float32Array, position: Positi
  * so the normal residual check and MI-GAN repair can follow, or null.
  */
 export async function removeMarkByTemplateSearch(image: PixelImageData): Promise<ImageDataRemovalResult | null> {
-  return removeMarkAt(image, await locateMarkByTemplate(image));
+  // Prefer the tighter, faster corner refinement when it applies; otherwise use
+  // the full-image memory-template scan.
+  const corner = await locateMarkByTemplate(image);
+  return removeMarkAt(image, corner ?? await locateMarkAnywhereByTemplate(image));
 }
 
 /** Reverse-alpha removal at a located match with the best-fitting opacity. */

@@ -51,6 +51,7 @@ export async function processImageOnServer(file: File, options: ProcessorOptions
     fileName: `gemclean-${baseName}.png`,
     detection: {
       applied: true, decisionTier: 'server', skipReason: null, size: null, position: null,
+      markCount: Number(response.headers.get('x-gemclean-mark-count') ?? 1),
       repairMode: (response.headers.get('x-gemclean-repair-mode') as WatermarkDetection['repairMode']) ?? 'reverse-alpha',
     },
   };

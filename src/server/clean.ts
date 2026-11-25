@@ -15,6 +15,7 @@ export const MAX_INPUT_PIXELS = 24_000_000;
 
 export interface CleanOutcome {
   applied: boolean;
+  markCount: number;
   repairMode: string | null;
   message: string | null;
   /** Cleaned PNG; null when no mark was removed. */
@@ -73,6 +74,7 @@ export async function cleanUploadedImage(file: File): Promise<CleanOutcome> {
   if (!meta.applied) {
     return {
       applied: false,
+      markCount: 0,
       repairMode: meta.repairMode ?? null,
       message: meta.qualityWarning ?? 'No supported Gemini mark was detected. The original was left unchanged.',
       png: null,
@@ -83,5 +85,14 @@ export async function cleanUploadedImage(file: File): Promise<CleanOutcome> {
   const png = await sharp(Buffer.from(pixels.buffer, pixels.byteOffset, pixels.byteLength), {
     raw: { width: info.width, height: info.height, channels: 4 },
   }).png().toBuffer();
-  return { applied: true, repairMode: meta.repairMode ?? 'reverse-alpha', message: null, png, miganError };
+  return {
+    applied: true,
+    markCount: typeof (meta as typeof meta & { markCount?: number }).markCount === 'number'
+      ? (meta as typeof meta & { markCount: number }).markCount
+      : 1,
+    repairMode: meta.repairMode ?? 'reverse-alpha',
+    message: null,
+    png,
+    miganError,
+  };
 }

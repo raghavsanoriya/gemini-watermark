@@ -28,6 +28,7 @@ export const POST = handle(async (request: Request) => {
       'Content-Type': 'image/png',
       'Cache-Control': 'no-store',
       'X-GemClean-Repair-Mode': outcome.repairMode ?? 'reverse-alpha',
+      'X-GemClean-Mark-Count': String(outcome.markCount),
       // Diagnostic flag only: the error text (which can name server paths) stays in the server log.
       ...(outcome.miganError ? { 'X-GemClean-Migan-Error': 'unavailable' } : {}),
     },

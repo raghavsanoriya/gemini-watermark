@@ -17,6 +17,8 @@ interface WorkerSuccess {
     repairSafety?: WatermarkDetection['repairSafety'];
     qualityStatus?: string | null;
     qualityWarning?: string | null;
+    markCount?: number;
+    positions?: WatermarkDetection['positions'];
   };
   /** Why the best-quality model could not be used, when it was asked for. */
   lamaError?: string | null;
@@ -114,7 +116,7 @@ export async function processImage(input: File, options: ProcessorOptions): Prom
   context.drawImage(bitmap, 0, 0);
   bitmap.close();
 
-  onProgress({ phase: 'processing', progress: 0.18, message: 'Locating the calibrated Gemini mark…' });
+  onProgress({ phase: 'processing', progress: 0.18, message: 'Scanning the full image for Gemini marks…' });
   const quality = options.quality ?? 'standard';
   const output = await runImageWorker(context.getImageData(0, 0, canvas.width, canvas.height), signal, quality, (message, fraction) => {
     // Model download fills 20-60%; the long repaint then sits at 65% until it finishes.
@@ -138,6 +140,8 @@ export async function processImage(input: File, options: ProcessorOptions): Prom
       skipReason: output.meta.skipReason,
       size: output.meta.size,
       position: output.meta.position,
+      markCount: output.meta.markCount,
+      positions: output.meta.positions,
       repairMode: output.meta.repairMode,
       repairSafety: output.meta.repairSafety,
       qualityStatus: output.meta.qualityStatus,

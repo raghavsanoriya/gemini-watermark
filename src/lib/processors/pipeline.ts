@@ -46,12 +46,33 @@ export interface CleanImageOptions {
   onLamaError?: (error: unknown) => void;
 }
 
+const MAX_MARKS_PER_IMAGE = 4;
+
+interface Position {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+function overlapsKnownMark(position: Position, known: Position[]): boolean {
+  return known.some((item) => {
+    const left = Math.max(position.x, item.x);
+    const top = Math.max(position.y, item.y);
+    const right = Math.min(position.x + position.width, item.x + item.width);
+    const bottom = Math.min(position.y + position.height, item.y + item.height);
+    const overlap = Math.max(0, right - left) * Math.max(0, bottom - top);
+    const smaller = Math.min(position.width * position.height, item.width * item.height);
+    return smaller > 0 && overlap / smaller >= 0.5;
+  });
+}
+
 /**
  * The full GemClean image pipeline, shared by the browser worker and the server:
  * calibrated reverse-alpha removal, a measured residual check, MI-GAN content-aware
  * repair when a leftover is visible, and Telea only as a fallback for clipped output.
  */
-export async function cleanImageData(
+async function cleanOneMark(
   input: PixelImageData,
   options: CleanImageOptions = {},
 ): Promise<ImageDataRemovalResult> {
@@ -168,4 +189,49 @@ export async function cleanImageData(
     };
   }
   return result;
+}
+
+/**
+ * Cleans up to four distinct visible marks. Gemini collages and stitched images
+ * can contain one mark per source panel, so a successful pass is fed back into
+ * the detector until no new region is found. Overlap detection prevents a faint
+ * residual in an already-cleaned region from being processed twice.
+ */
+export async function cleanImageData(
+  input: PixelImageData,
+  options: CleanImageOptions = {},
+): Promise<ImageDataRemovalResult> {
+  let current: PixelImageData = {
+    width: input.width,
+    height: input.height,
+    data: new Uint8ClampedArray(input.data),
+  };
+  let lastApplied: ImageDataRemovalResult | null = null;
+  let lastAttempt: ImageDataRemovalResult | null = null;
+  const positions: Position[] = [];
+
+  for (let pass = 0; pass < MAX_MARKS_PER_IMAGE; pass += 1) {
+    const result = await cleanOneMark(current, options);
+    lastAttempt = result;
+    const position = result.meta.position;
+    if (!result.meta.applied || !position || overlapsKnownMark(position, positions)) break;
+
+    positions.push(position);
+    current = {
+      width: result.imageData.width,
+      height: result.imageData.height,
+      data: new Uint8ClampedArray(result.imageData.data),
+    };
+    lastApplied = result;
+  }
+
+  if (!lastApplied) return lastAttempt!;
+  return {
+    imageData: current,
+    meta: {
+      ...lastApplied.meta,
+      markCount: positions.length,
+      positions,
+    } as typeof lastApplied.meta,
+  };
 }
