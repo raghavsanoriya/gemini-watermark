@@ -41,7 +41,7 @@ binaries (LGPL-3.0).
 
 ## Fonts
 
-Cabinet Grotesk, Ranade and Gambarino are from [Fontshare](https://www.fontshare.com/) by the Indian Type Foundry, used under the ITF Free Font License and self-hosted in `src/app/fonts/`. Geist Mono is from Vercel under the SIL Open Font License 1.1, self-hosted through `next/font`.
+Cabinet Grotesk, Ranade and Gambarino are from [Fontshare](https://www.fontshare.com/) by the Indian Type Foundry, used under the ITF Free Font License and self-hosted in `src/app/fonts/` (Cabinet Grotesk and Ranade are also bundled as TTF in `mobile/assets/fonts/`). Geist Mono is from Vercel under the SIL Open Font License 1.1, self-hosted through `next/font`.
 
 ## Demo photograph
 
