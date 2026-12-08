@@ -15,7 +15,7 @@ import type { RepairQuality } from '@/types/media';
 const TINY_MARK_SIZE = 18;
 import {
   hasMarkEvidence,
-  isGeminiPlacement,
+  locateMarkAnywhereByTemplate,
   locateMarkByTemplate,
   markScore,
   outlineResidual,
@@ -85,7 +85,12 @@ async function cleanOneMark(
   });
   // The free corner search runs at most once.
   let searched: TemplateMatch | null | undefined;
-  const search = async () => (searched === undefined ? (searched = await locateMarkByTemplate(original)) : searched);
+  const search = async () => {
+    if (searched !== undefined) return searched;
+    const corner = await locateMarkByTemplate(original);
+    searched = corner ?? await locateMarkAnywhereByTemplate(original);
+    return searched;
+  };
 
   type Located = { located: ImageDataRemovalResult; result: ImageDataRemovalResult };
   const fromSearch = async (match: TemplateMatch | null): Promise<Located | null> => {
@@ -99,7 +104,7 @@ async function cleanOneMark(
    * reverse solve then paints a dark sparkle in; a real mark always leaves its outline and shape.
    * It can also "validate" a standard-size mark in the wrong place on a resized image, so the
    * free search is consulted: if the two disagree on position or size, the better fit wins,
-   * provided the search's match sits where Gemini places the mark.
+   * provided the full-image template match is stronger.
    */
   const acceptCatalog = async (found: ImageDataRemovalResult): Promise<Located | null> => {
     const box = found.meta.position;
@@ -111,7 +116,6 @@ async function cleanOneMark(
       || Math.max(box.width, match.position.width) / Math.min(box.width, match.position.width) > 1.15
     );
     if (disagree && match && box
-      && isGeminiPlacement(original.width, original.height, match.position)
       && match.score > (await markScore(original, box)) + 0.05) {
       const better = await fromSearch(match);
       if (better) return better;
