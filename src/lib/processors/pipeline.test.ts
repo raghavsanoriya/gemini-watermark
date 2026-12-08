@@ -55,3 +55,57 @@ describe('image pipeline safeguards', () => {
     expect((result.meta as { repairMode?: string }).repairMode).toBe('content-aware-migan');
   }, 120_000);
 });
+
+describe('dark content under the mark', () => {
+  // The exemption must not let a phantom removal through in dark corners.
+  for (const [label, gain] of [['as shot', 1], ['darkened', 0.35]] as const) {
+    it(`leaves an unmarked 2752x1536 photograph untouched (${label})`, async () => {
+      const { data, info } = await sharp(demo('timber-after.jpg')).resize(2752, 1536, { fit: 'cover' })
+        .linear(gain, 0).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+      const image = { width: info.width, height: info.height, data: new Uint8ClampedArray(data) };
+      const result = await cleanImageData(image, noMigan);
+      expect(result.meta.applied).toBe(false);
+      expect(Buffer.from(result.imageData.data).equals(Buffer.from(image.data))).toBe(true);
+    }, 120_000);
+  }
+
+  // A lossless 2752x1536 photograph (a Gemini 2K size) whose dark wood grain has colour channels at 0.
+  // The exact solve restores them, and the engine used to count that as clipping damage and keep the
+  // marked original.
+  it('keeps the exact removal when the zero channels are the picture\'s own', async () => {
+    const width = 2752;
+    const height = 1536;
+    const size = 96;
+    const { data, info } = await sharp(demo('timber-after.jpg')).resize(width, height, { fit: 'cover' })
+      .ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    const truth = new Uint8ClampedArray(data);
+    const marked = new Uint8ClampedArray(truth);
+    const { createWatermarkEngine } = await import('@pilio/gemini-watermark-remover');
+    const alpha = await (await createWatermarkEngine()).getAlphaMap(size);
+    const left = info.width - 64 - size;
+    const top = info.height - 64 - size;
+    let zeroChannels = 0;
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const a = alpha[y * size + x];
+        const index = ((top + y) * width + left + x) * 4;
+        for (let channel = 0; channel < 3; channel += 1) {
+          if (truth[index + channel] === 0) zeroChannels += 1;
+          marked[index + channel] = Math.round(a * 255 + (1 - a) * truth[index + channel]);
+        }
+      }
+    }
+    expect(zeroChannels).toBeGreaterThan(50);
+
+    const result = await cleanImageData({ width, height, data: marked }, noMigan);
+    expect(result.meta.applied).toBe(true);
+    let error = 0;
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const index = ((top + y) * width + left + x) * 4;
+        for (let channel = 0; channel < 3; channel += 1) error += Math.abs(result.imageData.data[index + channel] - truth[index + channel]);
+      }
+    }
+    expect(error / (size * size * 3)).toBeLessThan(2);
+  }, 120_000);
+});

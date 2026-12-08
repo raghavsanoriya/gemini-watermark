@@ -140,7 +140,8 @@ describe('rate limit', () => {
     const start = 2_000_000;
     for (let index = 0; index < 30_000; index += 1) takeRateLimit(`10.0.${index >> 8}.${index & 255}-${index}`, start);
     expect(rateLimitEntryCount()).toBeLessThanOrEqual(10_000);
-  });
+    // 30,000 inserts take ~1 s alone, but longer while the image tests load every core.
+  }, 20_000);
 
   it('reads the client address from proxy headers', () => {
     expect(clientAddress(new Request('http://x/', { headers: { 'x-forwarded-for': '9.9.9.9, 10.0.0.1' } }))).toBe('9.9.9.9');

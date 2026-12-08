@@ -461,6 +461,49 @@ function getSurroundingLuminanceStats(
   };
 }
 
+const hasZeroChannel = (imageData: PixelImageData, index: number): boolean =>
+  imageData.data[index] <= 1 || imageData.data[index + 1] <= 1 || imageData.data[index + 2] <= 1;
+
+/**
+ * The engine counts a channel the removal brings down to 0 as clipping damage. A saturated or deep
+ * shadow photograph has channels at 0 of its own, and an exact removal restores them, so that count
+ * alone cannot tell damage from content. This compares the share of zero-channel pixels the removal
+ * produced inside the mark with the share in the untouched band around it.
+ */
+export function clippingMatchesSurroundings(
+  source: PixelImageData,
+  result: PixelImageData,
+  position: NonNullable<WatermarkMeta['position']>
+): boolean {
+  const border = Math.max(6, Math.ceil(position.width * 0.25));
+  const left = Math.max(0, position.x - border);
+  const top = Math.max(0, position.y - border);
+  const right = Math.min(source.width, position.x + position.width + border);
+  const bottom = Math.min(source.height, position.y + position.height + border);
+  let inside = 0;
+  let insideZero = 0;
+  let ring = 0;
+  let ringZero = 0;
+
+  for (let y = top; y < bottom; y += 1) {
+    for (let x = left; x < right; x += 1) {
+      const index = (y * source.width + x) * 4;
+      const within = x >= position.x && x < position.x + position.width &&
+        y >= position.y && y < position.y + position.height;
+      if (within) {
+        inside += 1;
+        if (hasZeroChannel(result, index)) insideZero += 1;
+      } else {
+        ring += 1;
+        if (hasZeroChannel(source, index)) ringZero += 1;
+      }
+    }
+  }
+
+  if (inside === 0 || ring === 0 || ringZero === 0) return false;
+  return insideZero / inside <= (ringZero / ring) * 2 + 0.005;
+}
+
 function expandToKnownMarkFootprint(
   imageData: PixelImageData,
   position: NonNullable<WatermarkMeta['position']>
@@ -496,6 +539,20 @@ export function isBoundedTextureRepairSafe(
   return repairedDistance <= unsafeDistance + 3 || repairedDistance <= 12;
 }
 
+/**
+ * True when the engine's clipping damage is only the picture's own zero channels coming back:
+ * no near-black or near-white damage, no visible leftover, and no more zero-channel pixels inside
+ * the mark than the untouched band around it has. The exact result is then kept as it is.
+ */
+function isRestoredContentClipping(source: PixelImageData, result: PixelImageData, meta: ExtendedMeta): boolean {
+  const damage = meta.qualitySignals?.damageComponents;
+  return !!meta.position &&
+    (damage?.nearBlack ?? 0) < DAMAGE_REPAIR_THRESHOLD &&
+    (damage?.nearWhite ?? 0) < DAMAGE_REPAIR_THRESHOLD &&
+    !hasVisibleResidual(source, result, meta.position) &&
+    clippingMatchesSurroundings(source, result, meta.position);
+}
+
 export function repairDetectedResidual(
   source: PixelImageData,
   result: ImageDataRemovalResult,
@@ -505,8 +562,9 @@ export function repairDetectedResidual(
   // misses leftovers on resized images. Repaint when the removal clipped pixels or
   // the mark is still measurably visible; otherwise keep the exact reverse-alpha result.
   const engineFlagged = shouldRepairDetectedResidual(meta);
+  const hasDestructiveDamage = hasDestructiveRemovalDamage(meta) && !isRestoredContentClipping(source, result.imageData, meta);
   const needsRepair = isRepairableSelection(meta) && !!meta.position && (
-    (engineFlagged && (hasDestructiveRemovalDamage(meta) || hasVisibleResidual(source, result.imageData, meta.position))) ||
+    (engineFlagged && (hasDestructiveDamage || hasVisibleResidual(source, result.imageData, meta.position))) ||
     hasVisibleResidual(source, result.imageData, meta.position, UNFLAGGED_RESIDUAL_LEVELS)
   );
   if (!needsRepair || !meta.position) {
@@ -521,7 +579,6 @@ export function repairDetectedResidual(
     };
   }
 
-  const hasDestructiveDamage = hasDestructiveRemovalDamage(meta);
   const repairPosition = hasDestructiveDamage
     ? expandToKnownMarkFootprint(source, meta.position)
     : meta.position;
