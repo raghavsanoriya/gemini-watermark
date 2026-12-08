@@ -1,0 +1,31 @@
+{
+  "expo": {
+    "name": "GemClean",
+    "slug": "gemini-watermark",
+    "owner": "raghavsanoriya",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "scheme": "gemclean",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.raghavsanoriya.gemclean"
+    },
+    "android": {
+      "package": "com.raghavsanoriya.gemclean",
+      "adaptiveIcon": {
+        "backgroundColor": "#101116",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": true
+    },
+    "plugins": [
+      ["expo-splash-screen", { "image": "./assets/splash-icon.png", "imageWidth": 220, "resizeMode": "contain", "backgroundColor": "#101116" }],
+      ["expo-image-picker", { "photosPermission": "Allow GemClean to choose a picture for watermark cleaning.", "microphonePermission": false }],
+      ["expo-media-library", { "photosPermission": "Allow GemClean to access your photos.", "savePhotosPermission": "Allow GemClean to save cleaned pictures.", "isAccessMediaLocationEnabled": false, "granularPermissions": ["photo"] }]
+    ],
+    "extra": { "eas": { "projectId": "bfe247e6-dcf1-42f7-bec0-2da2989229b5" } }
+  }
+}
