@@ -1,4 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <path d="M512 318c17 97 41 121 138 138v8c-97 17-121 41-138 138-17-97-41-121-138-138v-8c97-17 121-41 138-138Z" fill="#fff"/>
-  <circle cx="634" cy="634" r="31" fill="#fff"/>
+  <defs><mask id="seam"><rect width="1024" height="1024" fill="#fff"/><path d="M262 762L762 262" stroke="#000" stroke-width="30"/></mask></defs>
+  <g transform="translate(512 512) scale(0.78) translate(-512 -512)">
+    <path d="M512 292c26 151 63 188 214 214v12c-151 26-188 63-214 214-26-151-63-188-214-214v-12c151-26 188-63 214-214Z" fill="#fff" mask="url(#seam)"/>
+  </g>
 </svg>
