@@ -1,22 +1,28 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { ComponentRef, RefObject } from 'react';
 import type { ReactNode } from 'react';
 import { ActivityIndicator, Alert, Image, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import type { StyleProp, ViewStyle } from 'react-native';
 import { fetch } from 'expo/fetch';
-import { File, Paths } from 'expo-file-system';
+import Feather from '@expo/vector-icons/Feather';
+import { BlurTargetView, BlurView } from 'expo-blur';
+import * as DocumentPicker from 'expo-document-picker';
+import { Directory, File, FileMode, Paths } from 'expo-file-system';
 import { useFonts } from 'expo-font';
 import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
 type ImageRef = Awaited<ReturnType<ReturnType<typeof ImageManipulator.manipulate>['renderAsync']>>;
 import * as ImagePicker from 'expo-image-picker';
-import * as MediaLibrary from 'expo-media-library';
+import { Asset, requestPermissionsAsync as requestMediaPermissions } from 'expo-media-library';
 import * as Sharing from 'expo-sharing';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
-import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import appIcon from './assets/icon.png';
 import cabinetGroteskBold from './assets/fonts/CabinetGrotesk-Bold.ttf';
 import ranadeMedium from './assets/fonts/Ranade-Medium.ttf';
 import ranadeRegular from './assets/fonts/Ranade-Regular.ttf';
+import { createZipImageReader, ZipReadError } from './lib/zipImages';
+import type { ZipSkips } from './lib/zipImages';
 
 const CLEAN_API = 'https://gemini-watermark-gamma.vercel.app/api/clean/';
 const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
@@ -28,28 +34,47 @@ const FULL_SIZE_JPEG_QUALITIES = [0.97, 0.94, 0.9, 0.85, 0.8];
 const FALLBACK_WIDTHS = [3072, 2400];
 /** Covers the upload, the server's work and the download of the cleaned image. */
 const CLEAN_TIMEOUT_MS = 65_000;
+/** Pictures in one batch, from the gallery or a ZIP. */
+const MAX_BATCH = 50;
+/** The ZIP file itself, checked before it is read. */
+const MAX_ZIP_BYTES = 200 * 1024 * 1024;
+const ZIP_LIMITS = { maxImages: MAX_BATCH, maxEntryBytes: 40 * 1024 * 1024, maxTotalBytes: 300 * 1024 * 1024 };
+/** The archive is read in pieces of this size, so it is never in memory whole. */
+const ZIP_CHUNK_BYTES = 1024 * 1024;
+/** The server's own limit (GEMCLEAN_RATE_LIMIT over GEMCLEAN_RATE_WINDOW_MINUTES); a batch pauses when it is reached. */
+const SERVER_LIMIT_NOTE = 'The cleaner takes about 20 pictures every 10 minutes. A larger batch pauses and continues on its own.';
+/** Used when a refusal does not say how long to wait. */
+const DEFAULT_WAIT_SECONDS = 60;
+const MAX_WAIT_SECONDS = 15 * 60;
 
 void SplashScreen.preventAutoHideAsync();
 
-/* Hallmark · shape: app screen · genre: atmospheric (inferred) · theme: brand (the rust accent of the icon and the web app, Cabinet Grotesk and Ranade from src/app/fonts) · redesign: full · scope: app
- * signature: the picture itself, sized to its own proportions, with before and after under it · v2.0.0
- * Hallmark · reworded "GEMINI WATERMARK CLEANER" to "Gemini watermark cleaner" · 54 names tracked capitals
- * Hallmark · dropped the status dot · 10 names decorative dots · dropped the ✦ and ＋ glyphs · 11 names text glyphs as icons */
+/* Hallmark · shape: app screen · genre: modern-minimal (from the user's reference) · theme: custom, from the user's reference (light ground, one soft green, black pill actions, a frosted glass dock), the brand faces Cabinet Grotesk and Ranade kept · redesign: full · scope: app
+ * signature: the green card that starts a clean (the gallery, a ZIP), and a batch read like a statement, one row per picture · v2.0.0
+ * critique: the first screen is two choices and nothing else; every later screen keeps its one primary action in the dock, in black.
+ * waive 38iii: the headline mixes a regular and a bold line, as the user's reference does.
+ * Hallmark · reworded "Choose a Gemini image to begin." to the two start cards · the cards now carry the choice */
 const tokens = {
   color: {
-    ground: '#101116',
-    well: '#0b0c10',
-    raised: '#1b1d24',
-    text: '#fcf8f2',
-    muted: '#aaa7a1',
-    rule: '#31333a',
-    ruleStrong: '#4a4d56',
-    accent: '#b8472b',
-    accentPressed: '#9e3b23',
-    accentText: '#e3916f',
-    onAccent: '#fcf8f2',
-    error: '#f18b7a',
-    scrim: '#101116e6',
+    ground: '#f2f5f3',
+    surface: '#ffffff',
+    sunk: '#eef2ef',
+    green: '#cfe9d6',
+    greenInk: '#163d24',
+    ink: '#111214',
+    muted: '#59625c',
+    rule: '#dde4df',
+    /** The floating bar: frosted white over the blur, with a brighter edge. */
+    glass: '#ffffffa6',
+    glassEdge: '#ffffffd9',
+    onInk: '#ffffff',
+    inkPressed: '#2a2c30',
+    success: '#1f6b3f',
+    successWash: '#dff0e4',
+    error: '#b3261e',
+    errorWash: '#fbe3e0',
+    focus: '#1f6b3f',
+    shadow: '#0f1a20',
     none: 'transparent',
   },
   font: {
@@ -57,25 +82,29 @@ const tokens = {
     body: 'Ranade-Regular',
     bodyMedium: 'Ranade-Medium',
   },
-  size: { label: 15, body: 16, lead: 17, title: 20, display: 34 },
-  lineHeight: { display: 37, lead: 25, body: 22, small: 20 },
-  tracking: { title: -0.3, display: -0.7 },
-  space: { hair: 2, segment: 3, xs: 4, sm: 8, stack: 10, md: 12, lg: 16, gutter: 20, xl: 24, xxl: 32 },
-  radius: { frame: 18, control: 12, pill: 999 },
-  border: { dashed: 1.5, focus: 2 },
-  opacity: { pressed: 0.8, pressedOther: 0.72, disabled: 0.55 },
-  control: { primary: 54, min: 44, tab: 44, tabWidth: 84, status: 24, empty: 340 },
+  size: { note: 14, label: 15, body: 16, lead: 17, title: 20, card: 24, display: 42 },
+  lineHeight: { display: 44, card: 28, lead: 25, body: 22, small: 20 },
+  tracking: { title: -0.3, display: -1.2 },
+  space: { hair: 2, segment: 4, xs: 4, sm: 8, stack: 10, md: 12, lg: 16, gutter: 20, xl: 24, xxl: 32 },
+  radius: { card: 28, frame: 24, row: 20, control: 999, thumb: 14 },
+  border: { focus: 2 },
+  opacity: { pressed: 0.85, disabled: 0.45 },
+  control: { primary: 56, min: 48, tab: 44, tabWidth: 84, status: 24, iconButton: 56, dockPad: 8 },
   /** The picture frame: height clamp (min, max, share of the window), fallback height and aspect range. */
   frame: { min: 280, max: 520, fallback: 380, ratio: 0.5, aspectMin: 0.62, aspectMax: 1.6 },
-  icon: { bar: 30, barRadius: 8, plus: 60, plusBar: 22, plusStroke: 2.5 },
+  icon: { bar: 32, barRadius: 9, sm: 18, md: 22, badge: 44, thumb: 56 },
   measure: { lead: 340 },
+  elevation: { card: 2, dock: 10 },
 } as const;
 
 const FONTS = {
+  ...Feather.font,
   [tokens.font.display]: cabinetGroteskBold,
   [tokens.font.body]: ranadeRegular,
   [tokens.font.bodyMedium]: ranadeMedium,
 };
+
+type IconName = keyof typeof Feather.glyphMap;
 
 type LocalImage = {
   uri: string;
@@ -93,9 +122,43 @@ type Tone = 'info' | 'error';
 
 type Variant = 'primary' | 'secondary' | 'quiet';
 
+type BatchStatus = 'queued' | 'cleaning' | 'cleaned' | 'nothing' | 'failed';
+
+type BatchItem = {
+  id: string;
+  source: LocalImage;
+  status: BatchStatus;
+  result: LocalImage | null;
+  markCount: number | null;
+  note: string;
+  /** Whether trying the same picture again could help. */
+  retry: boolean;
+  saved: boolean;
+};
+
+/** `ready`: picked, not started. `stopped`: cancelled with pictures still queued. */
+type BatchPhase = 'opening' | 'ready' | 'running' | 'waiting' | 'stopped' | 'done';
+
+type Batch = {
+  items: BatchItem[];
+  phase: BatchPhase;
+  /** When a paused batch carries on, in epoch milliseconds. */
+  resumeAt: number | null;
+  /** What the batch's source left out (pictures over the limit, unreadable entries). */
+  notice: string;
+  /** The folder ZIP entries were written to, removed with the batch. */
+  folderUri: string | null;
+};
+
+type Run = { controller: AbortController; reason: 'user' | 'timeout' | null };
+
+type CleanOutcome =
+  | { kind: 'cleaned'; image: LocalImage; markCount: number | null }
+  | { kind: 'nothing'; unsafe: boolean };
+
 /** A Pressable with every state drawn: rest, pressed, focused (hardware keyboard, D-pad), disabled. */
 function Control({
-  onPress, onPressIn, onPressOut, disabled = false, busy, style, pressedStyle, accessibilityLabel,
+  onPress, onPressIn, onPressOut, disabled = false, busy, style, pressedStyle, accessibilityLabel, accessibilityHint,
   accessibilityRole = 'button', selected, accessible = true, children,
 }: {
   onPress: () => void;
@@ -107,6 +170,7 @@ function Control({
   style: StyleProp<ViewStyle>;
   pressedStyle?: StyleProp<ViewStyle>;
   accessibilityLabel?: string;
+  accessibilityHint?: string;
   accessibilityRole?: 'button' | 'tab';
   selected?: boolean;
   /** False keeps a gesture-only surface out of the accessibility tree and focus order; its children stay readable. */
@@ -120,6 +184,7 @@ function Control({
       focusable={accessible}
       accessibilityRole={accessible ? accessibilityRole : undefined}
       accessibilityLabel={accessibilityLabel}
+      accessibilityHint={accessibilityHint}
       accessibilityState={accessible ? { disabled, selected, busy } : undefined}
       disabled={disabled}
       onPress={onPress}
@@ -140,14 +205,16 @@ function Control({
   );
 }
 
-function ActionButton({ label, onPress, variant = 'primary', disabled = false, busy = false, accessibilityLabel }: {
+function ActionButton({ label, onPress, variant = 'primary', disabled = false, busy = false, icon, accessibilityLabel }: {
   label: string;
   onPress: () => void;
   variant?: Variant;
   disabled?: boolean;
   busy?: boolean;
+  icon?: IconName;
   accessibilityLabel?: string;
 }) {
+  const ink = variant === 'primary' ? color.onInk : color.ink;
   return (
     <Control
       onPress={onPress}
@@ -163,20 +230,102 @@ function ActionButton({ label, onPress, variant = 'primary', disabled = false, b
       pressedStyle={variant === 'primary' ? styles.buttonPrimaryPressed : styles.buttonOtherPressed}
     >
       <View style={styles.buttonInner}>
-        {busy && <ActivityIndicator color={tokens.color.onAccent} size="small" />}
-        <Text style={[styles.buttonText, variant !== 'primary' && styles.buttonTextOther, variant === 'quiet' && styles.buttonTextQuiet]}>{label}</Text>
+        {busy ? <ActivityIndicator color={ink} size="small" /> : icon && <Feather name={icon} size={tokens.icon.sm} color={ink} />}
+        <Text style={[styles.buttonText, variant !== 'primary' && styles.buttonTextOther]}>{label}</Text>
       </View>
     </Control>
   );
 }
 
-/** The empty frame's mark: a plus drawn from two bars, not a text glyph. */
-function PlusMark() {
+/** A round icon control for the dock, with its name written under it. */
+function DockButton({ icon, label, onPress, disabled = false, busy = false, accessibilityLabel }: {
+  icon: IconName;
+  label: string;
+  onPress: () => void;
+  disabled?: boolean;
+  busy?: boolean;
+  accessibilityLabel?: string;
+}) {
   return (
-    <View style={styles.plusRing}>
-      <View style={styles.plusBarH} />
-      <View style={styles.plusBarV} />
+    <Control
+      onPress={onPress}
+      disabled={disabled}
+      busy={busy}
+      accessibilityLabel={accessibilityLabel ?? label}
+      style={styles.dockButton}
+      pressedStyle={styles.dockButtonPressed}
+    >
+      <View style={styles.dockIcon}>
+        {busy ? <ActivityIndicator color={color.ink} size="small" /> : <Feather name={icon} size={tokens.icon.md} color={color.ink} />}
+      </View>
+      <Text style={styles.dockLabel} numberOfLines={1}>{label}</Text>
+    </Control>
+  );
+}
+
+/**
+ * The floating bar that holds a screen's actions, above the home indicator: frosted glass over the
+ * screen behind it. Android blurs only what sits in `blurTarget` (Android 12 and later); older
+ * versions show the translucent white layer alone.
+ */
+function Dock({ children, blurTarget }: { children: ReactNode; blurTarget: RefObject<ComponentRef<typeof View> | null> }) {
+  const insets = useSafeAreaInsets();
+  return (
+    <View style={[styles.dockWrap, { paddingBottom: Math.max(insets.bottom, space.md) }]} pointerEvents="box-none">
+      <View style={styles.dockShadow}>
+        <View style={styles.dock}>
+          <BlurView
+            style={StyleSheet.absoluteFill}
+            tint="light"
+            intensity={40}
+            blurMethod="dimezisBlurViewSdk31Plus"
+            blurTarget={blurTarget}
+            pointerEvents="none"
+          />
+          <View style={styles.dockGlass} pointerEvents="none" />
+          {children}
+        </View>
+      </View>
     </View>
+  );
+}
+
+/** One of the two ways to start, drawn as a soft coloured card. */
+function StartCard({ tone, icon, title, text, detail, onPress, busy = false, disabled = false, accessibilityLabel }: {
+  tone: 'green' | 'plain';
+  icon: IconName;
+  title: string;
+  text: string;
+  detail: string;
+  onPress: () => void;
+  busy?: boolean;
+  disabled?: boolean;
+  accessibilityLabel: string;
+}) {
+  const ink = tone === 'green' ? color.greenInk : color.ink;
+  return (
+    <Control
+      onPress={onPress}
+      disabled={disabled}
+      busy={busy}
+      accessibilityLabel={accessibilityLabel}
+      style={[styles.startCard, tone === 'green' ? styles.startGreen : styles.startPlain]}
+      pressedStyle={styles.startPressed}
+    >
+      <View style={styles.startTop}>
+        <View style={[styles.startBadge, tone === 'plain' && styles.startBadgePlain]}>
+          <Feather name={icon} size={tokens.icon.md} color={ink} />
+        </View>
+        <View style={[styles.startArrow, tone === 'plain' && styles.startArrowPlain]}>
+          {busy
+            ? <ActivityIndicator color={tone === 'plain' ? color.onInk : color.ink} size="small" />
+            : <Feather name="arrow-up-right" size={tokens.icon.md} color={tone === 'plain' ? color.onInk : color.ink} />}
+        </View>
+      </View>
+      <Text style={[styles.startTitle, { color: ink }]}>{title}</Text>
+      <Text style={[styles.startText, { color: ink }]}>{text}</Text>
+      <Text style={[styles.startDetail, { color: ink }]}>{detail}</Text>
+    </Control>
   );
 }
 
@@ -193,6 +342,16 @@ class PlainError extends Error {
   }
 }
 
+/** The server's per-address limit was reached; `waitSeconds` comes from its Retry-After header. */
+class RateLimited extends PlainError {
+  readonly waitSeconds: number | null;
+
+  constructor(message: string, waitSeconds: number | null) {
+    super(message, true);
+    this.waitSeconds = waitSeconds;
+  }
+}
+
 /** Thrown by preparation when its run was cancelled; the run ends silently. */
 class Cancelled extends Error {}
 
@@ -202,6 +361,15 @@ function deleteQuietly(uri: string) {
     new File(uri).delete();
   } catch {
     // Already removed, or never written.
+  }
+}
+
+/** Removes a folder this app wrote, with everything in it. */
+function deleteFolderQuietly(uri: string) {
+  try {
+    new Directory(uri).delete();
+  } catch {
+    // Already removed.
   }
 }
 
@@ -241,6 +409,61 @@ function normaliseMimeType(mimeType: string): string {
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
 
+/** A gallery pick as this app's own image record. */
+function fromPickerAsset(asset: ImagePicker.ImagePickerAsset, index: number): LocalImage {
+  const inferred = asset.mimeType ? null : inferMimeType(asset.fileName, asset.uri);
+  // An unknown type is marked as such so prepareUpload re-encodes it instead of sending it blind.
+  const mimeType = normaliseMimeType(asset.mimeType || inferred?.mimeType || 'application/octet-stream');
+  let size = asset.fileSize ?? 0;
+  if (!size) {
+    try {
+      size = new File(asset.uri).size ?? 0;
+    } catch {
+      // Unknown size: prepareUpload treats 0 as "re-encode to be safe".
+      size = 0;
+    }
+  }
+  return {
+    uri: asset.uri,
+    name: asset.fileName ?? `gemini-${Date.now()}-${index + 1}.${inferred?.extension ?? 'jpg'}`,
+    mimeType,
+    size,
+    width: asset.width || undefined,
+    height: asset.height || undefined,
+  };
+}
+
+/** The name a cleaned copy is saved under: the original's name, marked as cleaned, as PNG. */
+function cleanedName(sourceName: string): string {
+  const stem = sourceName.replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').trim().slice(0, 80);
+  return `${stem || 'picture'}-cleaned.png`;
+}
+
+/** The time left on a pause, as m:ss. */
+function countdown(milliseconds: number): string {
+  const seconds = Math.max(0, Math.ceil(milliseconds / 1000));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+/** Resolves true after `ms`, or false at once when the signal aborts. */
+function wait(ms: number, signal: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve(false);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    signal.addEventListener('abort', onAbort);
+  });
+}
+
 /**
  * Turns a refused upload into a sentence the app writes itself, chosen by status. The server's own
  * text is written for the web app, so it is never shown here.
@@ -265,13 +488,234 @@ function refusalMessage(response: {
   return { text: 'The image could not be cleaned. Try again in a moment.', retry: true };
 }
 
-type Run = { controller: AbortController; reason: 'user' | 'timeout' | null };
+/** The shorter reason a batch row gives, by what went wrong. */
+function rowFailure(error: unknown, timedOut: boolean): string {
+  if (timedOut) return 'Took too long and was stopped';
+  if (!(error instanceof PlainError)) return 'Could not be cleaned';
+  if (/too large|over 4 MB/.test(error.message)) return 'Too large for the cleaner';
+  if (/not supported/.test(error.message)) return 'File type not supported';
+  if (/reach the cleaning service|connection dropped/.test(error.message)) return 'No connection';
+  if (/could not read|form the cleaner|prepared/.test(error.message)) return 'Could not be read';
+  if (/service had a problem/.test(error.message)) return 'The service had a problem';
+  return 'Could not be cleaned';
+}
+
+/**
+ * Fits the picture under the server's upload limit while keeping it as close to the original as
+ * possible. The exact removal works best on untouched pixels at the original size: a lossless copy
+ * is tried first, then JPEG from near-lossless quality downwards, and only then a smaller copy,
+ * since resizing moves the mark off the sizes Gemini uses.
+ *
+ * Every native image and context is released before this returns, and a cancelled run stops after
+ * the step it is on, removing anything it wrote.
+ */
+async function prepareUpload(image: LocalImage, isCancelled: () => boolean, onPreparing: () => void): Promise<LocalImage> {
+  const supported = ['image/jpeg', 'image/png', 'image/webp'].includes(image.mimeType);
+  const pixels = (image.width ?? 0) * (image.height ?? 0);
+  if (supported && image.size > 0 && image.size <= MAX_UPLOAD_BYTES && pixels <= MAX_UPLOAD_PIXELS) return image;
+
+  onPreparing();
+  const baseName = image.name.replace(/\.[^.]+$/, '');
+  /** Stops a cancelled run here, deleting the copy it has just written, if any. */
+  const stopIfCancelled = (written?: LocalImage | null) => {
+    if (!isCancelled()) return;
+    if (written) deleteQuietly(written.uri);
+    throw new Cancelled();
+  };
+  const tryEncode = async (ref: ImageRef, format: SaveFormat, compress: number): Promise<LocalImage | null> => {
+    const saved = await ref.saveAsync({ format, compress });
+    const file = new File(saved.uri);
+    let size = 0;
+    try {
+      size = file.size ?? 0;
+    } catch {
+      size = 0;
+    }
+    if (size > 0 && size <= MAX_UPLOAD_BYTES) {
+      const png = format === SaveFormat.PNG;
+      return {
+        uri: saved.uri,
+        name: `${baseName}.${png ? 'png' : 'jpg'}`,
+        mimeType: png ? 'image/png' : 'image/jpeg',
+        size,
+        width: saved.width,
+        height: saved.height,
+      };
+    }
+    deleteQuietly(saved.uri);
+    return null;
+  };
+
+  // Full size first. Only pictures over the server's pixel cap (never a Gemini original) are scaled here.
+  const fullContext = ImageManipulator.manipulate(image.uri);
+  let full: ImageRef | null = null;
+  let fullWidth = 0;
+  try {
+    if (pixels > MAX_UPLOAD_PIXELS && image.width) {
+      fullContext.resize({ width: Math.floor(image.width * Math.sqrt(MAX_UPLOAD_PIXELS / pixels)) });
+    }
+    full = await fullContext.renderAsync();
+    fullWidth = full.width;
+    stopIfCancelled();
+    // A picture whose size was unknown (a ZIP entry the decoder could not measure) is checked here.
+    const fullPixels = full.width * full.height;
+    if (!pixels && fullPixels > MAX_UPLOAD_PIXELS) {
+      throw new PlainError('This image is too large for the cleaner. It accepts up to 4 MB and 24 megapixels. Choose a smaller copy.', false);
+    }
+    // A lossless copy only helps when the source is in a format the server refuses (HEIC, GIF) or was
+    // just scaled; re-encoding an oversized PNG as PNG rarely brings it under the limit.
+    const resized = pixels > MAX_UPLOAD_PIXELS;
+    if (resized || !supported) {
+      const lossless = await tryEncode(full, SaveFormat.PNG, 1);
+      stopIfCancelled(lossless);
+      if (lossless) return lossless;
+    }
+    for (const quality of FULL_SIZE_JPEG_QUALITIES) {
+      const encoded = await tryEncode(full, SaveFormat.JPEG, quality);
+      stopIfCancelled(encoded);
+      if (encoded) return encoded;
+    }
+  } finally {
+    releaseQuietly(full);
+    releaseQuietly(fullContext);
+  }
+
+  // Last resort: a smaller copy. The server's template search still finds a resized mark.
+  for (const width of FALLBACK_WIDTHS) {
+    if (!fullWidth || fullWidth <= width) continue;
+    stopIfCancelled();
+    const context = ImageManipulator.manipulate(image.uri);
+    let smaller: ImageRef | null = null;
+    try {
+      context.resize({ width });
+      smaller = await context.renderAsync();
+      stopIfCancelled();
+      const encoded = await tryEncode(smaller, SaveFormat.JPEG, 0.9);
+      stopIfCancelled(encoded);
+      if (encoded) return encoded;
+    } finally {
+      releaseQuietly(smaller);
+      releaseQuietly(context);
+    }
+  }
+  throw new PlainError('This image is still over 4 MB after preparation. Choose a smaller copy.', false);
+}
+
+/**
+ * Sends one picture to the cleaner and writes the result to the cache. Shared by the single-picture
+ * screen and the batch. Returns null when the run stopped being current (cancelled or replaced);
+ * throws `Cancelled`, a `PlainError` (a `RateLimited` on 429) or an `aborted` Error otherwise.
+ */
+async function cleanImage(input: LocalImage, run: Run, current: () => boolean, onPreparing: () => void): Promise<CleanOutcome | null> {
+  let upload: LocalImage | null = null;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    try {
+      upload = await prepareUpload(input, () => !current(), onPreparing);
+    } catch (error) {
+      if (error instanceof Cancelled || error instanceof PlainError) throw error;
+      throw new PlainError('This image could not be prepared for upload. Choose another image.', false);
+    }
+    // A cancel that landed after the last preparation step is honoured here, before anything is sent.
+    if (!current()) return null;
+
+    const form = new FormData();
+    form.append('file', new File(upload.uri), upload.name);
+    // The limit covers the request and the download of the body; it is cleared in the finally below.
+    timeout = setTimeout(() => {
+      run.reason = 'timeout';
+      run.controller.abort();
+    }, CLEAN_TIMEOUT_MS);
+    let response: Awaited<ReturnType<typeof fetch>>;
+    try {
+      response = await fetch(CLEAN_API, { method: 'POST', body: form, signal: run.controller.signal });
+    } catch {
+      // Our own aborts are told apart by the reason we recorded; anything else is the network.
+      if (run.reason) throw new Error('aborted');
+      throw new PlainError('Could not reach the cleaning service. Check your connection and try again.');
+    }
+    if (!current()) return null;
+    const contentType = response.headers.get('content-type') ?? '';
+
+    if (!response.ok) {
+      const refusal = refusalMessage(response);
+      if (response.status === 429) {
+        const seconds = Number(response.headers.get('retry-after'));
+        throw new RateLimited(refusal.text, Number.isFinite(seconds) && seconds > 0 ? seconds : null);
+      }
+      throw new PlainError(refusal.text, refusal.retry);
+    }
+    if (contentType.includes('application/json')) {
+      // An OK JSON answer means the server kept the picture as it was. `unchanged-unsafe` says it found a
+      // likely mark but removing it would damage the area; anything else means no mark was found.
+      const body = await response.json().catch(() => null) as { applied?: unknown; repairMode?: unknown } | null;
+      if (!current()) return null;
+      if (body?.applied !== false) throw new PlainError('The image could not be cleaned. Try again in a moment.');
+      return { kind: 'nothing', unsafe: body.repairMode === 'unchanged-unsafe' };
+    }
+
+    // The API answers a clean with image/png; anything else (an HTML error page, an empty body) is not a result.
+    if (!contentType.toLowerCase().startsWith('image/')) throw new PlainError('The image could not be cleaned. Try again in a moment.');
+    const tooLarge = 'The cleaned image is too large to save safely on this device.';
+    const declaredSize = Number(response.headers.get('content-length') ?? 0);
+    if (declaredSize > MAX_OUTPUT_BYTES) throw new PlainError(tooLarge, false);
+    let bytes: Uint8Array;
+    try {
+      bytes = await response.bytes();
+    } catch {
+      if (run.reason) throw new Error('aborted');
+      throw new PlainError('The connection dropped while the cleaned image was downloading. Try again.');
+    }
+    clearTimeout(timeout);
+    if (!current()) return null;
+    if (bytes.byteLength === 0) throw new PlainError('The image could not be cleaned. Try again in a moment.');
+    if (bytes.byteLength > MAX_OUTPUT_BYTES) throw new PlainError(tooLarge, false);
+    const output = new File(Paths.cache, `gemclean-${Date.now()}-${Math.floor(Math.random() * 1e6)}.png`);
+    output.create({ overwrite: true, intermediates: true });
+    await output.write(bytes);
+    if (!current()) {
+      deleteQuietly(output.uri);
+      return null;
+    }
+    // Only the server's own count is shown; a missing or unreadable header leaves the number out.
+    const header = Number(response.headers.get('x-gemclean-mark-count'));
+    return {
+      kind: 'cleaned',
+      image: {
+        uri: output.uri,
+        name: cleanedName(input.name),
+        mimeType: 'image/png',
+        size: output.size ?? bytes.byteLength,
+        width: upload.width,
+        height: upload.height,
+      },
+      markCount: Number.isInteger(header) && header > 0 ? header : null,
+    };
+  } finally {
+    clearTimeout(timeout);
+    // The prepared copy is only needed for the upload; the picked picture itself is never touched.
+    if (upload && upload.uri !== input.uri) deleteQuietly(upload.uri);
+  }
+}
+
+/** Writes one cleaned picture into a folder the person picked. */
+async function writeToFolder(folder: Directory, image: LocalImage) {
+  const bytes = await new File(image.uri).bytes();
+  let target: File;
+  try {
+    target = folder.createFile(image.name, 'image/png');
+  } catch {
+    // A file of that name is already there (Android renames on its own; iOS refuses).
+    target = folder.createFile(image.name.replace(/\.png$/i, `-${Date.now()}.png`), 'image/png');
+  }
+  await target.write(bytes);
+}
 
 function AppContent() {
   const [source, setSource] = useState<LocalImage | null>(null);
   const [result, setResult] = useState<LocalImage | null>(null);
   const [stage, setStage] = useState<Stage>('empty');
-  const [message, setMessage] = useState('Choose a Gemini image to begin.');
+  const [message, setMessage] = useState('');
   /** The status line's colour follows what it says, never the stage. */
   const [messageTone, setMessageTone] = useState<Tone>('info');
   /** Whether repeating the failed upload could help; false offers another image as the only way on. */
@@ -283,15 +727,38 @@ function AppContent() {
   const [savedUri, setSavedUri] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [sharing, setSharing] = useState(false);
+  const [folderSaving, setFolderSaving] = useState(false);
+  const [picking, setPicking] = useState<'gallery' | 'zip' | null>(null);
+  const [batch, setBatchState] = useState<Batch | null>(null);
+  const [now, setNow] = useState(() => Date.now());
   const runRef = useRef<Run | null>(null);
+  const batchRef = useRef<Batch | null>(null);
+  const batchRunRef = useRef<Run | null>(null);
+  const itemRunRef = useRef<Run | null>(null);
   // Set before the first await, so a second tap in the same frame is ignored; the state above only draws.
   const savingRef = useRef(false);
   const sharingRef = useRef(false);
+  const folderRef = useRef(false);
   const pickingRef = useRef(false);
+  /** What the glass dock blurs on Android: the scrolling screen behind it. */
+  const blurTargetRef = useRef<ComponentRef<typeof View> | null>(null);
   const { height: windowHeight } = useWindowDimensions();
 
   // Leaving the screen ends any upload still in flight.
-  useEffect(() => () => runRef.current?.controller.abort(), []);
+  useEffect(() => () => {
+    runRef.current?.controller.abort();
+    batchRunRef.current?.controller.abort();
+    itemRunRef.current?.controller.abort();
+  }, []);
+
+  // A paused batch shows its countdown, a second at a time, only while it waits.
+  const waiting = batch?.phase === 'waiting';
+  useEffect(() => {
+    if (!waiting) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [waiting]);
 
   const showOriginal = holding && stage === 'complete';
   const preview = useMemo(
@@ -305,146 +772,214 @@ function AppContent() {
     setMessageTone(tone);
   };
 
-  const pickImage = async () => {
-    if (pickingRef.current) return;
-    pickingRef.current = true;
-    try {
-      const picked = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ['images'],
-        allowsEditing: false,
-        quality: 1,
-      });
-      if (picked.canceled) return;
-      const asset = picked.assets[0];
-      const inferred = asset.mimeType ? null : inferMimeType(asset.fileName, asset.uri);
-      // An unknown type is marked as such so prepareUpload re-encodes it instead of sending it blind.
-      const mimeType = normaliseMimeType(asset.mimeType || inferred?.mimeType || 'application/octet-stream');
-      let size = asset.fileSize ?? 0;
-      if (!size) {
-        try {
-          size = new File(asset.uri).size ?? 0;
-        } catch {
-          // Unknown size: prepareUpload treats 0 as "re-encode to be safe".
-          size = 0;
-        }
-      }
-      setSource({
-        uri: asset.uri,
-        name: asset.fileName ?? `gemini-${Date.now()}.${inferred?.extension ?? 'jpg'}`,
-        mimeType,
-        size,
-        width: asset.width,
-        height: asset.height,
-      });
+  /** The batch lives in a ref for the running loop and in state for the screen; both change together. */
+  const commitBatch = (next: Batch | null) => {
+    batchRef.current = next;
+    setBatchState(next);
+  };
+  const patchBatch = (patch: Partial<Batch>) => {
+    const current = batchRef.current;
+    if (current) commitBatch({ ...current, ...patch });
+  };
+  const patchItem = (id: string, patch: Partial<BatchItem>) => {
+    const current = batchRef.current;
+    if (current) commitBatch({ ...current, items: current.items.map((item) => (item.id === id ? { ...item, ...patch } : item)) });
+  };
+
+  /** Stops any batch and removes the files it wrote: ZIP entries and cleaned copies. */
+  const discardBatch = () => {
+    const run = batchRunRef.current;
+    if (run) {
+      run.reason = 'user';
+      run.controller.abort();
+    }
+    const item = itemRunRef.current;
+    if (item) {
+      item.reason = 'user';
+      item.controller.abort();
+    }
+    batchRunRef.current = null;
+    itemRunRef.current = null;
+    const current = batchRef.current;
+    if (current) {
+      for (const entry of current.items) if (entry.result) deleteQuietly(entry.result.uri);
+      if (current.folderUri) deleteFolderQuietly(current.folderUri);
+    }
+    commitBatch(null);
+  };
+
+  /** Back to the start screen, from either the single picture or a batch. */
+  const startOver = () => {
+    const leave = () => {
+      runRef.current?.controller.abort();
+      runRef.current = null;
+      discardBatch();
+      setSource(null);
       setResult(null);
+      setStage('empty');
       setMarkCount(0);
       setSavedUri(null);
       setHolding(false);
-      setShowing('before');
-      setStage('ready');
-      setCanRetry(true);
-      say('Ready to scan the full picture.');
+      say('');
+    };
+    const unsaved = batchRef.current?.items.some((item) => item.status === 'cleaned' && !item.saved);
+    if (unsaved) {
+      Alert.alert('Leave this batch?', 'Cleaned pictures you have not saved will be removed from this device.', [
+        { text: 'Stay', style: 'cancel' },
+        { text: 'Leave', style: 'destructive', onPress: leave },
+      ]);
+      return;
+    }
+    leave();
+  };
+
+  const openSingle = (image: LocalImage) => {
+    discardBatch();
+    setSource(image);
+    setResult(null);
+    setMarkCount(0);
+    setSavedUri(null);
+    setHolding(false);
+    setShowing('before');
+    setStage('ready');
+    setCanRetry(true);
+    say('Ready to scan the full picture.');
+  };
+
+  const openBatch = (images: LocalImage[], notice: string, folderUri: string | null) => {
+    runRef.current?.controller.abort();
+    runRef.current = null;
+    setSource(null);
+    setResult(null);
+    setStage('empty');
+    commitBatch({
+      items: images.map((image, index) => ({
+        id: `${Date.now()}-${index}`,
+        source: image,
+        status: 'queued',
+        result: null,
+        markCount: null,
+        note: 'Waiting to be cleaned',
+        retry: true,
+        saved: false,
+      })),
+      phase: 'ready',
+      resumeAt: null,
+      notice,
+      folderUri,
+    });
+  };
+
+  const pickImages = async () => {
+    if (pickingRef.current) return;
+    pickingRef.current = true;
+    setPicking('gallery');
+    try {
+      const picked = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsMultipleSelection: true,
+        selectionLimit: MAX_BATCH,
+        quality: 1,
+      });
+      if (picked.canceled || !picked.assets.length) return;
+      const images = picked.assets.slice(0, MAX_BATCH).map(fromPickerAsset);
+      if (images.length === 1) {
+        openSingle(images[0]);
+        return;
+      }
+      const left = picked.assets.length - images.length;
+      openBatch(images, left > 0 ? `${plural(left, 'picture')} over the limit of ${MAX_BATCH} left out.` : '', null);
     } catch {
       Alert.alert('Could not open your gallery', 'Try again.');
     } finally {
       pickingRef.current = false;
+      setPicking(null);
     }
   };
 
   /**
-   * Fits the picture under the server's upload limit while keeping it as close to the original as
-   * possible. The exact removal works best on untouched pixels at the original size: a lossless copy
-   * is tried first, then JPEG from near-lossless quality downwards, and only then a smaller copy,
-   * since resizing moves the mark off the sizes Gemini uses.
-   *
-   * Every native image and context is released before this returns, and a cancelled run stops after
-   * the step it is on, removing anything it wrote.
+   * Reads the pictures out of a ZIP the person picks. The picker's cache copy is read in pieces, each
+   * picture is written to a folder of its own as soon as it is complete, and the copy is then removed.
    */
-  const prepareUpload = async (image: LocalImage, isCancelled: () => boolean): Promise<LocalImage> => {
-    const supported = ['image/jpeg', 'image/png', 'image/webp'].includes(image.mimeType);
-    const pixels = (image.width ?? 0) * (image.height ?? 0);
-    if (supported && image.size > 0 && image.size <= MAX_UPLOAD_BYTES && pixels <= MAX_UPLOAD_PIXELS) return image;
-
-    say('Preparing the image for secure upload…');
-    const baseName = image.name.replace(/\.[^.]+$/, '');
-    /** Stops a cancelled run here, deleting the copy it has just written, if any. */
-    const stopIfCancelled = (written?: LocalImage | null) => {
-      if (!isCancelled()) return;
-      if (written) deleteQuietly(written.uri);
-      throw new Cancelled();
-    };
-    const tryEncode = async (ref: ImageRef, format: SaveFormat, compress: number): Promise<LocalImage | null> => {
-      const saved = await ref.saveAsync({ format, compress });
-      const file = new File(saved.uri);
-      let size = 0;
-      try {
-        size = file.size ?? 0;
-      } catch {
-        size = 0;
-      }
-      if (size > 0 && size <= MAX_UPLOAD_BYTES) {
-        const png = format === SaveFormat.PNG;
-        return {
-          uri: saved.uri,
-          name: `${baseName}.${png ? 'png' : 'jpg'}`,
-          mimeType: png ? 'image/png' : 'image/jpeg',
-          size,
-          width: saved.width,
-          height: saved.height,
-        };
-      }
-      deleteQuietly(saved.uri);
-      return null;
-    };
-
-    // Full size first. Only pictures over the server's pixel cap (never a Gemini original) are scaled here.
-    const fullContext = ImageManipulator.manipulate(image.uri);
-    let full: ImageRef | null = null;
-    let fullWidth = 0;
+  const importZip = async () => {
+    if (pickingRef.current) return;
+    pickingRef.current = true;
+    setPicking('zip');
+    let pickedUri: string | null = null;
+    let folder: Directory | null = null;
     try {
-      if (pixels > MAX_UPLOAD_PIXELS && image.width) {
-        fullContext.resize({ width: Math.floor(image.width * Math.sqrt(MAX_UPLOAD_PIXELS / pixels)) });
+      const picked = await DocumentPicker.getDocumentAsync({
+        // Android file providers often report a ZIP as octet-stream; the name is checked below.
+        type: ['application/zip', 'application/x-zip-compressed', 'application/octet-stream'],
+        copyToCacheDirectory: true,
+        multiple: false,
+      });
+      if (picked.canceled || !picked.assets.length) return;
+      const asset = picked.assets[0];
+      pickedUri = asset.uri;
+      const isZip = /\.zip$/i.test(asset.name) || /zip/i.test(asset.mimeType ?? '');
+      if (!isZip) {
+        Alert.alert('Not a ZIP file', 'Choose a .zip file that holds PNG, JPG, WebP or HEIC pictures.');
+        return;
       }
-      full = await fullContext.renderAsync();
-      fullWidth = full.width;
-      stopIfCancelled();
-      // A lossless copy only helps when the source is in a format the server refuses (HEIC, GIF) or was
-      // just scaled; re-encoding an oversized PNG as PNG rarely brings it under the limit.
-      const resized = pixels > MAX_UPLOAD_PIXELS;
-      if (resized || !supported) {
-        const lossless = await tryEncode(full, SaveFormat.PNG, 1);
-        stopIfCancelled(lossless);
-        if (lossless) return lossless;
+      const archive = new File(asset.uri);
+      const size = asset.size ?? archive.size ?? 0;
+      if (size > MAX_ZIP_BYTES) {
+        Alert.alert('ZIP too large', `Choose a ZIP of up to ${MAX_ZIP_BYTES / 1024 / 1024} MB.`);
+        return;
       }
-      for (const quality of FULL_SIZE_JPEG_QUALITIES) {
-        const encoded = await tryEncode(full, SaveFormat.JPEG, quality);
-        stopIfCancelled(encoded);
-        if (encoded) return encoded;
-      }
-    } finally {
-      releaseQuietly(full);
-      releaseQuietly(fullContext);
-    }
+      if (!size) throw new ZipReadError('empty');
 
-    // Last resort: a smaller copy. The server's template search still finds a resized mark.
-    for (const width of FALLBACK_WIDTHS) {
-      if (!fullWidth || fullWidth <= width) continue;
-      stopIfCancelled();
-      const context = ImageManipulator.manipulate(image.uri);
-      let smaller: ImageRef | null = null;
+      folder = new Directory(Paths.cache, `gemclean-zip-${Date.now()}`);
+      folder.create({ intermediates: true, idempotent: true });
+      const reader = createZipImageReader(ZIP_LIMITS);
+      const images: LocalImage[] = [];
+      const handle = archive.open(FileMode.ReadOnly);
       try {
-        context.resize({ width });
-        smaller = await context.renderAsync();
-        stopIfCancelled();
-        const encoded = await tryEncode(smaller, SaveFormat.JPEG, 0.9);
-        stopIfCancelled(encoded);
-        if (encoded) return encoded;
+        const total = handle.size ?? size;
+        while ((handle.offset ?? 0) < total) {
+          const chunk = await handle.readBytes(Math.min(ZIP_CHUNK_BYTES, total - (handle.offset ?? 0)));
+          if (!chunk.length) break;
+          reader.push(chunk, (handle.offset ?? total) >= total);
+          for (const entry of reader.drain()) {
+            // The file name is this app's own; the entry's name is only ever shown.
+            const file = new File(folder, `${entry.index}.${entry.extension}`);
+            file.create({ overwrite: true });
+            await file.write(entry.bytes);
+            const dimensions = await Image.getSize(file.uri).catch(() => null);
+            images.push({
+              uri: file.uri,
+              name: entry.name,
+              mimeType: entry.mimeType,
+              size: entry.bytes.byteLength,
+              width: dimensions?.width,
+              height: dimensions?.height,
+            });
+          }
+        }
       } finally {
-        releaseQuietly(smaller);
-        releaseQuietly(context);
+        handle.close();
       }
+
+      const notice = describeSkips(reader.skips);
+      if (!images.length) {
+        deleteFolderQuietly(folder.uri);
+        Alert.alert('No pictures found', notice || 'This ZIP holds no PNG, JPG, WebP or HEIC pictures.');
+        return;
+      }
+      openBatch(images, notice, folder.uri);
+      folder = null;
+    } catch (error) {
+      if (folder) deleteFolderQuietly(folder.uri);
+      Alert.alert('Could not open the ZIP', error instanceof ZipReadError
+        ? 'This file is damaged or is not a ZIP archive. Choose another file.'
+        : 'The ZIP could not be read on this device. Try again, or choose the pictures from your gallery.');
+    } finally {
+      // The picker's copy lives in this app's cache; the pictures are already out of it.
+      if (pickedUri) deleteQuietly(pickedUri);
+      pickingRef.current = false;
+      setPicking(null);
     }
-    throw new PlainError('This image is still over 4 MB after preparation. Choose a smaller copy.', false);
   };
 
   const clean = async (again = false) => {
@@ -453,99 +988,34 @@ function AppContent() {
     const run: Run = { controller: new AbortController(), reason: null };
     runRef.current = run;
     const current = () => runRef.current === run;
-    let upload: LocalImage | null = null;
-    let timeout: ReturnType<typeof setTimeout> | undefined;
     setHolding(false);
     setStage('cleaning');
     setCanRetry(true);
     say(again ? 'Scanning the cleaned result again…' : 'Scanning the full picture for Gemini marks…');
 
     try {
-      try {
-        upload = await prepareUpload(input, () => !current());
-      } catch (error) {
-        if (error instanceof Cancelled || error instanceof PlainError) throw error;
-        throw new PlainError('This image could not be prepared for upload. Choose another image.', false);
-      }
-      // A cancel that landed after the last preparation step is honoured here, before anything is sent.
-      if (!current()) return;
-
-      const form = new FormData();
-      form.append('file', new File(upload.uri), upload.name);
-      // The limit covers the request and the download of the body; it is cleared in the finally below.
-      timeout = setTimeout(() => {
-        run.reason = 'timeout';
-        run.controller.abort();
-      }, CLEAN_TIMEOUT_MS);
-      let response: Awaited<ReturnType<typeof fetch>>;
-      try {
-        response = await fetch(CLEAN_API, { method: 'POST', body: form, signal: run.controller.signal });
-      } catch {
-        // Our own aborts are told apart by the reason we recorded; anything else is the network.
-        if (run.reason) throw new Error('aborted');
-        throw new PlainError('Could not reach the cleaning service. Check your connection and try again.');
-      }
-      if (!current()) return;
-      const contentType = response.headers.get('content-type') ?? '';
-
-      if (!response.ok) {
-        const refusal = refusalMessage(response);
-        throw new PlainError(refusal.text, refusal.retry);
-      }
-      if (contentType.includes('application/json')) {
-        // An OK JSON answer means the server kept the picture as it was. `unchanged-unsafe` says it found a
-        // likely mark but removing it would damage the area; anything else means no mark was found.
-        const body = await response.json().catch(() => null) as { applied?: unknown; repairMode?: unknown } | null;
-        if (!current()) return;
-        if (body?.applied !== false) throw new PlainError('The image could not be cleaned. Try again in a moment.');
-        const unsafe = body.repairMode === 'unchanged-unsafe';
+      const outcome = await cleanImage(input, run, current, () => say('Preparing the image for secure upload…'));
+      if (!outcome || !current()) return;
+      if (outcome.kind === 'nothing') {
         if (again && result) {
           setStage('complete');
-          say(unsafe
+          say(outcome.unsafe
             ? 'Scan complete. A likely mark was left in place, because removing it would damage this area. The cleaned picture is unchanged.'
             : 'Scan complete. No additional Gemini marks were found.');
         } else {
           setStage('nothing');
-          say(unsafe
+          say(outcome.unsafe
             ? 'A likely Gemini mark was found but left in place, because removing it would damage this area. The picture is unchanged.'
             : 'No Gemini mark was found. The picture is unchanged.');
         }
         return;
       }
-
-      // The API answers a clean with image/png; anything else (an HTML error page, an empty body) is not a result.
-      if (!contentType.toLowerCase().startsWith('image/')) throw new PlainError('The image could not be cleaned. Try again in a moment.');
-      const tooLarge = 'The cleaned image is too large to save safely on this device.';
-      const declaredSize = Number(response.headers.get('content-length') ?? 0);
-      if (declaredSize > MAX_OUTPUT_BYTES) throw new PlainError(tooLarge, false);
-      let bytes: Uint8Array;
-      try {
-        bytes = await response.bytes();
-      } catch {
-        if (run.reason) throw new Error('aborted');
-        throw new PlainError('The connection dropped while the cleaned image was downloading. Try again.');
-      }
-      clearTimeout(timeout);
-      if (!current()) return;
-      if (bytes.byteLength === 0) throw new PlainError('The image could not be cleaned. Try again in a moment.');
-      if (bytes.byteLength > MAX_OUTPUT_BYTES) throw new PlainError(tooLarge, false);
-      const output = new File(Paths.cache, `gemclean-${Date.now()}.png`);
-      output.create({ overwrite: true, intermediates: true });
-      await output.write(bytes);
-      if (!current()) return;
-      // Only the server's own count is shown; a missing or unreadable header leaves the number out.
-      const header = Number(response.headers.get('x-gemclean-mark-count'));
-      const cleanedCount = Number.isInteger(header) && header > 0 ? header : null;
+      const cleanedCount = outcome.markCount;
       const previous = again ? markCount : 0;
       const nextCount = cleanedCount !== null && previous !== null ? previous + cleanedCount : null;
-      setResult({
-        uri: output.uri,
-        name: output.name,
-        mimeType: 'image/png',
-        size: output.size ?? bytes.byteLength,
-        width: upload.width,
-        height: upload.height,
-      });
+      // A rescan replaces the earlier result, which this app wrote and no longer shows.
+      if (again && result && result.uri !== savedUri) deleteQuietly(result.uri);
+      setResult({ ...outcome.image, name: cleanedName((source ?? input).name) });
       setMarkCount(nextCount);
       setShowing('after');
       setStage('complete');
@@ -571,9 +1041,6 @@ function AppContent() {
           : error instanceof PlainError ? error.message : 'The image could not be cleaned. Try again in a moment.', 'error');
       }
     } finally {
-      clearTimeout(timeout);
-      // The prepared copy is only needed for the upload; the picked picture itself is never touched.
-      if (upload && upload.uri !== input.uri) deleteQuietly(upload.uri);
       if (current()) runRef.current = null;
     }
   };
@@ -589,25 +1056,193 @@ function AppContent() {
     say(result ? 'Scan cancelled. The cleaned picture is unchanged.' : 'Cleaning cancelled. The picture is unchanged.');
   };
 
+  /**
+   * Cleans the queued pictures one at a time. When the server's limit is reached the batch pauses for
+   * as long as the server asks and then carries on; nothing is marked failed for it.
+   */
+  const runBatch = async () => {
+    if (batchRunRef.current || !batchRef.current) return;
+    const run: Run = { controller: new AbortController(), reason: null };
+    batchRunRef.current = run;
+    const current = () => batchRunRef.current === run;
+    patchBatch({ phase: 'running', resumeAt: null });
+    try {
+      while (current()) {
+        const next = batchRef.current?.items.find((item) => item.status === 'queued');
+        if (!next) break;
+        patchItem(next.id, { status: 'cleaning', note: 'Scanning for Gemini marks' });
+        const itemRun: Run = { controller: new AbortController(), reason: null };
+        itemRunRef.current = itemRun;
+        try {
+          const outcome = await cleanImage(next.source, itemRun, current, () => patchItem(next.id, { note: 'Preparing for upload' }));
+          if (!outcome || !current()) break;
+          if (outcome.kind === 'cleaned') {
+            patchItem(next.id, {
+              status: 'cleaned',
+              result: outcome.image,
+              markCount: outcome.markCount,
+              note: outcome.markCount ? `${plural(outcome.markCount, 'mark')} removed` : 'Cleaned',
+            });
+          } else {
+            patchItem(next.id, {
+              status: 'nothing',
+              note: outcome.unsafe ? 'Likely mark left: removing it would damage the picture' : 'No Gemini mark found',
+            });
+          }
+        } catch (error) {
+          if (!current() || error instanceof Cancelled) break;
+          if (error instanceof RateLimited) {
+            const seconds = Math.min(MAX_WAIT_SECONDS, Math.max(5, error.waitSeconds ?? DEFAULT_WAIT_SECONDS));
+            patchItem(next.id, { status: 'queued', note: 'Waiting to be cleaned' });
+            patchBatch({ phase: 'waiting', resumeAt: Date.now() + seconds * 1000 });
+            const resumed = await wait(seconds * 1000, run.controller.signal);
+            if (!resumed || !current()) break;
+            patchBatch({ phase: 'running', resumeAt: null });
+            continue;
+          }
+          const timedOut = itemRun.reason === 'timeout';
+          patchItem(next.id, {
+            status: 'failed',
+            retry: timedOut || !(error instanceof PlainError) || error.retry,
+            note: rowFailure(error, timedOut),
+          });
+        } finally {
+          if (itemRunRef.current === itemRun) itemRunRef.current = null;
+        }
+      }
+    } finally {
+      if (current()) {
+        batchRunRef.current = null;
+        const left = batchRef.current?.items.some((item) => item.status === 'queued');
+        patchBatch({ phase: left ? 'stopped' : 'done', resumeAt: null });
+      }
+    }
+  };
+
+  /** Stops the batch after the picture in flight; pictures not yet cleaned stay queued. */
+  const cancelBatch = () => {
+    const run = batchRunRef.current;
+    if (!run) return;
+    run.reason = 'user';
+    run.controller.abort();
+    const item = itemRunRef.current;
+    if (item) {
+      item.reason = 'user';
+      item.controller.abort();
+    }
+    batchRunRef.current = null;
+    itemRunRef.current = null;
+    const current = batchRef.current;
+    if (current) {
+      commitBatch({
+        ...current,
+        phase: 'stopped',
+        resumeAt: null,
+        items: current.items.map((entry) => (entry.status === 'cleaning' ? { ...entry, status: 'queued', note: 'Waiting to be cleaned' } : entry)),
+      });
+    }
+  };
+
+  const retryFailed = () => {
+    const current = batchRef.current;
+    if (!current || batchRunRef.current) return;
+    commitBatch({
+      ...current,
+      items: current.items.map((entry) => (entry.status === 'failed' && entry.retry ? { ...entry, status: 'queued', note: 'Waiting to be cleaned' } : entry)),
+    });
+    void runBatch();
+  };
+
+  /** Asks once for permission to add photos; true when the app may save. */
+  const mayAddPhotos = async () => {
+    const permission = await requestMediaPermissions(true, ['photo']);
+    if (permission.granted) return true;
+    Alert.alert('Permission needed', 'Allow GemClean to add photos, so cleaned pictures can be saved to your gallery.');
+    return false;
+  };
+
   const save = async () => {
     if (!result || savingRef.current || savedUri === result.uri) return;
     savingRef.current = true;
     const target = result.uri;
     setSaving(true);
     try {
-      const permission = await MediaLibrary.requestPermissionsAsync(true, ['photo']);
-      if (!permission.granted) {
-        Alert.alert('Permission needed', 'Allow photo access to save the cleaned image to your gallery.');
-        return;
-      }
-      await MediaLibrary.saveToLibraryAsync(target);
+      if (!(await mayAddPhotos())) return;
+      await Asset.create(target);
       setSavedUri(target);
-      Alert.alert('Saved', 'The cleaned image is now in your gallery.');
+      Alert.alert('Saved', 'The cleaned picture is now in your gallery.');
     } catch {
-      Alert.alert('Could not save', 'The cleaned image could not be saved to your gallery. Try again.');
+      Alert.alert('Could not save', 'The cleaned picture could not be saved to your gallery. Try again, or save it to a folder.');
     } finally {
       savingRef.current = false;
       setSaving(false);
+    }
+  };
+
+  const saveAllToGallery = async () => {
+    const current = batchRef.current;
+    const pending = current?.items.filter((item) => item.status === 'cleaned' && item.result && !item.saved) ?? [];
+    if (!pending.length || savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      if (!(await mayAddPhotos())) return;
+      let added = 0;
+      for (const item of pending) {
+        try {
+          await Asset.create(item.result!.uri);
+          patchItem(item.id, { saved: true });
+          added += 1;
+        } catch {
+          // Counted below; the others are still saved.
+        }
+      }
+      const missed = pending.length - added;
+      Alert.alert(missed ? 'Partly saved' : 'Saved', missed
+        ? `${plural(added, 'picture')} saved to your gallery; ${missed} could not be saved. Try again, or save them to a folder.`
+        : `${plural(added, 'cleaned picture')} now in your gallery.`);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
+
+  /** Lets the person choose any folder (Downloads, a memory card, a cloud drive) and writes the pictures there. */
+  const saveToFolder = async (images: LocalImage[]) => {
+    if (!images.length || folderRef.current) return;
+    folderRef.current = true;
+    setFolderSaving(true);
+    try {
+      let folder: Directory;
+      try {
+        folder = await Directory.pickDirectoryAsync();
+      } catch (error) {
+        // Closing the folder picker is not an error worth a message.
+        if (!/cancel/i.test(error instanceof Error ? error.message : String(error))) {
+          Alert.alert('Could not open your folders', 'Try again, or save to the gallery instead.');
+        }
+        return;
+      }
+      let written = 0;
+      for (const image of images) {
+        try {
+          await writeToFolder(folder, image);
+          written += 1;
+        } catch {
+          // Counted below.
+        }
+      }
+      const missed = images.length - written;
+      if (!written) {
+        Alert.alert('Could not save', 'This folder does not accept new files. Choose another folder.');
+      } else {
+        Alert.alert(missed ? 'Partly saved' : 'Saved', missed
+          ? `${plural(written, 'picture')} saved to ${folder.name || 'the folder'}; ${missed} could not be written.`
+          : `${written === 1 ? 'The cleaned picture is' : `${written} cleaned pictures are`} now in ${folder.name || 'the folder you chose'}.`);
+      }
+    } finally {
+      folderRef.current = false;
+      setFolderSaving(false);
     }
   };
 
@@ -620,9 +1255,9 @@ function AppContent() {
         Alert.alert('Sharing unavailable', 'This device cannot open the share sheet.');
         return;
       }
-      await Sharing.shareAsync(result.uri, { dialogTitle: 'Share cleaned image', mimeType: 'image/png', UTI: 'public.png' });
+      await Sharing.shareAsync(result.uri, { dialogTitle: 'Share cleaned picture', mimeType: 'image/png', UTI: 'public.png' });
     } catch {
-      Alert.alert('Could not share', 'The share sheet could not open the cleaned image. Try again.');
+      Alert.alert('Could not share', 'The share sheet could not open the cleaned picture. Try again.');
     } finally {
       sharingRef.current = false;
       setSharing(false);
@@ -639,80 +1274,226 @@ function AppContent() {
     ? 'Visible Gemini marks removed from this picture.'
     : `${plural(markCount, 'visible Gemini mark')} removed from this picture.`;
   const rescanning = stage === 'cleaning' && result !== null;
-  const chooseAnother = <ActionButton label="Choose another image" onPress={() => void pickImage()} />;
-  const chooseAnotherQuiet = <ActionButton label="Choose another image" onPress={() => void pickImage()} variant="quiet" />;
+  const home = !source && !batch;
+
+  const counts = useMemo(() => {
+    const items = batch?.items ?? [];
+    const count = (status: BatchStatus) => items.filter((item) => item.status === status).length;
+    return {
+      total: items.length,
+      queued: count('queued'),
+      cleaned: count('cleaned'),
+      nothing: count('nothing'),
+      failed: count('failed'),
+      retryable: items.filter((item) => item.status === 'failed' && item.retry).length,
+      unsaved: items.filter((item) => item.status === 'cleaned' && !item.saved).length,
+      finished: items.length - count('queued') - count('cleaning'),
+    };
+  }, [batch]);
+
+  const batchStatus = (() => {
+    if (!batch) return '';
+    switch (batch.phase) {
+      case 'opening': return 'Opening the ZIP…';
+      case 'ready': return `${plural(counts.total, 'picture')} ready to clean.`;
+      case 'running': return `Cleaning picture ${Math.min(counts.finished + 1, counts.total)} of ${counts.total}…`;
+      case 'waiting': return `The cleaner's limit was reached. Continuing in ${countdown((batch.resumeAt ?? now) - now)}.`;
+      case 'stopped': return `Stopped. ${plural(counts.queued, 'picture')} not cleaned yet.`;
+      case 'done': return [
+        `${counts.cleaned} cleaned`,
+        counts.nothing ? `${counts.nothing} without a mark` : '',
+        counts.failed ? `${counts.failed} could not be cleaned` : '',
+      ].filter(Boolean).join(', ') + '.';
+    }
+  })();
+
+  const cleanedImages = batch?.items.filter((item) => item.status === 'cleaned' && item.result).map((item) => item.result!) ?? [];
+
+  /** The dock's contents, for whichever screen is showing; null shows no dock. */
+  const dock = (() => {
+    if (batch) {
+      if (batch.phase === 'ready') {
+        return <View style={styles.dockFill}><ActionButton label={`Clean ${plural(counts.total, 'picture')}`} icon="zap" onPress={() => void runBatch()} /></View>;
+      }
+      if (batch.phase === 'running' || batch.phase === 'waiting') {
+        return (
+          <>
+            <View style={styles.dockFill}>
+              <ActionButton label={batch.phase === 'waiting' ? 'Paused' : `${counts.finished} of ${counts.total} done`} onPress={() => {}} disabled busy />
+            </View>
+            <DockButton icon="x" label="Stop" onPress={cancelBatch} accessibilityLabel="Stop the batch" />
+          </>
+        );
+      }
+      if (batch.phase === 'stopped' || batch.phase === 'done') {
+        if (!counts.cleaned) return null;
+        return (
+          <>
+            <DockButton icon="folder" label="Folder" onPress={() => void saveToFolder(cleanedImages)} busy={folderSaving} disabled={folderSaving} accessibilityLabel="Save all cleaned pictures to a folder" />
+            <View style={styles.dockFill}>
+              {counts.unsaved ? (
+                <ActionButton label={saving ? 'Saving…' : `Save ${counts.unsaved} to gallery`} icon="download" onPress={() => void saveAllToGallery()} disabled={saving} busy={saving} />
+              ) : (
+                <ActionButton label="All in gallery" icon="check" onPress={() => {}} variant="secondary" disabled />
+              )}
+            </View>
+          </>
+        );
+      }
+      return null;
+    }
+    if (!source) {
+      return (
+        <>
+          <DockButton icon="archive" label="ZIP" onPress={() => void importZip()} busy={picking === 'zip'} disabled={picking !== null} accessibilityLabel="Import a ZIP file of pictures" />
+          <View style={styles.dockFill}>
+            <ActionButton label="Choose pictures" icon="image" onPress={() => void pickImages()} busy={picking === 'gallery'} disabled={picking !== null} />
+          </View>
+        </>
+      );
+    }
+    if (stage === 'ready') return <View style={styles.dockFill}><ActionButton label="Scan & clean" icon="zap" onPress={() => void clean(false)} /></View>;
+    if (stage === 'cleaning') {
+      return (
+        <>
+          <View style={styles.dockFill}><ActionButton label={rescanning ? 'Scanning…' : 'Cleaning…'} onPress={() => {}} disabled busy /></View>
+          <DockButton icon="x" label="Cancel" onPress={cancel} accessibilityLabel={rescanning ? 'Cancel scan' : 'Cancel cleaning'} />
+        </>
+      );
+    }
+    if (stage === 'complete' && result) {
+      return (
+        <>
+          <DockButton icon="folder" label="Folder" onPress={() => void saveToFolder([result])} busy={folderSaving} disabled={folderSaving} accessibilityLabel="Save the cleaned picture to a folder" />
+          <View style={styles.dockFill}>
+            {saved ? (
+              <ActionButton label="In gallery" icon="check" onPress={() => {}} variant="secondary" disabled accessibilityLabel="Saved to gallery" />
+            ) : (
+              <ActionButton label={saving ? 'Saving…' : 'Save to gallery'} icon="download" onPress={() => void save()} disabled={saving} busy={saving} />
+            )}
+          </View>
+          <DockButton icon="share-2" label="Share" onPress={() => void share()} disabled={sharing} accessibilityLabel="Share the cleaned picture" />
+        </>
+      );
+    }
+    if (stage === 'error' && canRetry) return <View style={styles.dockFill}><ActionButton label="Try again" icon="rotate-ccw" onPress={() => void clean(false)} /></View>;
+    return <View style={styles.dockFill}><ActionButton label="Choose another picture" icon="image" onPress={() => void pickImages()} /></View>;
+  })();
 
   return (
-    <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
-      <StatusBar style="light" />
-      <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
-        <View style={styles.bar}>
+    <SafeAreaView style={styles.safe} edges={['top']}>
+      <StatusBar style="dark" />
+      {/* The header stays put while the screen scrolls under it; a hairline divides the two. */}
+      <View style={styles.header}>
+        {home ? (
           <Image source={appIcon} alt="" style={styles.barIcon} accessibilityIgnoresInvertColors accessible={false} />
-          <Text style={styles.wordmark} accessibilityRole="header">GemClean</Text>
-          <Text style={styles.barNote} numberOfLines={1}>Watermark cleaner</Text>
+        ) : (
+          <Control onPress={startOver} style={styles.backButton} pressedStyle={styles.dockButtonPressed} accessibilityLabel="Back to the start">
+            <Feather name="chevron-left" size={tokens.icon.md} color={color.ink} />
+          </Control>
+        )}
+        <View style={styles.headerText}>
+          <Text style={styles.headerNote} numberOfLines={1}>
+            {batch ? 'Batch' : source ? 'One picture' : 'Gemini watermark cleaner'}
+          </Text>
+          <Text style={styles.wordmark} accessibilityRole="header">GemClean.</Text>
         </View>
-
-        {!source && (
-          <View style={styles.intro}>
-            <Text style={styles.title}>Remove every mark.{`\n`}Keep the picture.</Text>
-            <Text style={styles.lead}>Scans the full image for one or multiple visible Gemini marks.</Text>
+        {batch && batch.phase !== 'opening' && (
+          <View style={styles.headerChip}>
+            <Text style={styles.headerChipText}>{plural(batch.items.length, 'picture')}</Text>
           </View>
         )}
-
-        <View style={styles.stage}>
-          {preview && result && stage === 'complete' ? (
-            // Hold to compare: pressing shows the original, releasing the cleaned one. The tabs below stay
-            // the accessible way to switch, so this surface is gesture-only and out of the accessibility tree.
-            <Control
-              accessible={false}
-              onPress={() => {}}
-              onPressIn={() => setHolding(true)}
-              onPressOut={() => setHolding(false)}
-              style={styles.pictureHold}
-              pressedStyle={styles.pictureHoldPressed}
-            >
-              <Image
-                source={{ uri: preview.uri }}
-                style={[styles.picture, { maxHeight: frameMaxHeight }, frameRatio ? { aspectRatio: frameRatio } : styles.pictureFallback]}
-                resizeMode="contain"
-                alt={preview === result ? 'The cleaned picture' : 'The original picture'}
+      </View>
+      <BlurTargetView ref={blurTargetRef} style={styles.blurTarget}>
+      <ScrollView contentContainerStyle={[styles.scroll, dock && styles.scrollDocked]} showsVerticalScrollIndicator={false}>
+        {home && (
+          <>
+            <View style={styles.intro}>
+              <Text style={styles.title} accessibilityRole="header">
+                <Text style={styles.titleLight}>Remove{'\n'}</Text>
+                <Text>every mark.{'\n'}</Text>
+                <Text style={styles.titleLight}>Keep the picture.</Text>
+              </Text>
+              <Text style={styles.lead}>Scans each full picture for one or more visible Gemini marks.</Text>
+            </View>
+            <View style={styles.startCards}>
+              <StartCard
+                tone="green"
+                icon="image"
+                title="From your gallery"
+                text={`One picture, or up to ${MAX_BATCH} at once.`}
+                detail="PNG, JPG, WebP or HEIC"
+                onPress={() => void pickImages()}
+                busy={picking === 'gallery'}
+                disabled={picking !== null}
+                accessibilityLabel={`Choose pictures from your gallery, up to ${MAX_BATCH}`}
               />
-            </Control>
-          ) : preview ? (
-            <Image
-              source={{ uri: preview.uri }}
-              style={[styles.picture, { maxHeight: frameMaxHeight }, frameRatio ? { aspectRatio: frameRatio } : styles.pictureFallback]}
-              resizeMode="contain"
-              alt={preview === result ? 'The cleaned picture' : 'The original picture'}
-            />
-          ) : (
-            <Control onPress={() => void pickImage()} style={styles.empty} accessibilityLabel="Choose a picture from your gallery">
-              <PlusMark />
-              <Text style={styles.emptyTitle}>Choose a picture</Text>
-              <Text style={styles.emptyText}>PNG, JPG, WebP or HEIC</Text>
-            </Control>
-          )}
+              <StartCard
+                tone="plain"
+                icon="archive"
+                title="A ZIP of pictures"
+                text={`Up to ${MAX_BATCH} pictures from one archive.`}
+                detail={`ZIP files up to ${MAX_ZIP_BYTES / 1024 / 1024} MB`}
+                onPress={() => void importZip()}
+                busy={picking === 'zip'}
+                disabled={picking !== null}
+                accessibilityLabel="Import a ZIP file of pictures"
+              />
+            </View>
+          </>
+        )}
 
-          <View style={styles.stageFoot}>
-            {result && (
-              <View style={styles.segment} accessibilityRole="tablist">
-                {(['before', 'after'] as const).map((side) => (
-                  <Control
-                    key={side}
-                    accessibilityRole="tab"
-                    selected={showing === side}
-                    onPress={() => setShowing(side)}
-                    style={[styles.segmentItem, showing === side && styles.segmentItemActive]}
-                    pressedStyle={styles.segmentPressed}
-                  >
-                    <Text style={[styles.segmentText, showing === side && styles.segmentTextActive]}>
-                      {side === 'before' ? 'Before' : 'After'}
-                    </Text>
-                  </Control>
-                ))}
-              </View>
-            )}
+        {source && !batch && (
+          <View style={styles.stage}>
+            <View style={styles.frameCard}>
+              {preview && result && stage === 'complete' ? (
+                // Hold to compare: pressing shows the original, releasing the cleaned one. The tabs below stay
+                // the accessible way to switch, so this surface is gesture-only and out of the accessibility tree.
+                <Control
+                  accessible={false}
+                  onPress={() => {}}
+                  onPressIn={() => setHolding(true)}
+                  onPressOut={() => setHolding(false)}
+                  style={styles.pictureHold}
+                  pressedStyle={styles.pictureHoldPressed}
+                >
+                  <Image
+                    source={{ uri: preview.uri }}
+                    style={[styles.picture, { maxHeight: frameMaxHeight }, frameRatio ? { aspectRatio: frameRatio } : styles.pictureFallback]}
+                    resizeMode="contain"
+                    alt={preview === result ? 'The cleaned picture' : 'The original picture'}
+                  />
+                </Control>
+              ) : preview && (
+                <Image
+                  source={{ uri: preview.uri }}
+                  style={[styles.picture, { maxHeight: frameMaxHeight }, frameRatio ? { aspectRatio: frameRatio } : styles.pictureFallback]}
+                  resizeMode="contain"
+                  alt={preview === result ? 'The cleaned picture' : 'The original picture'}
+                />
+              )}
+              {result && (
+                <View style={styles.segment} accessibilityRole="tablist">
+                  {(['before', 'after'] as const).map((side) => (
+                    <Control
+                      key={side}
+                      accessibilityRole="tab"
+                      selected={showing === side}
+                      onPress={() => setShowing(side)}
+                      style={[styles.segmentItem, showing === side && styles.segmentItemActive]}
+                      pressedStyle={styles.segmentPressed}
+                    >
+                      <Text style={[styles.segmentText, showing === side && styles.segmentTextActive]}>
+                        {side === 'before' ? 'Before' : 'After'}
+                      </Text>
+                    </Control>
+                  ))}
+                </View>
+              )}
+            </View>
+
             <View style={styles.statusBlock}>
+              <Text style={styles.fileName} numberOfLines={1}>{source.name}</Text>
               <View style={styles.status} accessibilityLiveRegion="polite">
                 <Text style={[styles.statusText, messageTone === 'error' && styles.statusError]}>{message}</Text>
                 {result && stage === 'complete' && <Text style={styles.statusNote}>{markLine}</Text>}
@@ -724,56 +1505,108 @@ function AppContent() {
                 </Text>
               )}
             </View>
-          </View>
-        </View>
 
-        {source && stage === 'ready' && (
-          <View style={styles.actions}>
-            <ActionButton label="Scan & clean" onPress={() => void clean(false)} />
-            {chooseAnotherQuiet}
+            <View style={styles.actions}>
+              {result && stage === 'complete' && (
+                <ActionButton label="Scan again" icon="refresh-cw" onPress={() => void clean(true)} variant="secondary" accessibilityLabel="Scan the cleaned result again" />
+              )}
+              {stage !== 'cleaning' && (
+                <ActionButton label={stage === 'complete' ? 'Clean another picture' : 'Choose another picture'} onPress={() => void pickImages()} variant="quiet" />
+              )}
+            </View>
           </View>
         )}
-        {stage === 'cleaning' && (
-          <View style={styles.actions}>
-            <ActionButton label={rescanning ? 'Scanning…' : 'Cleaning…'} onPress={() => {}} disabled busy />
-            <ActionButton label="Cancel" onPress={cancel} variant="quiet" accessibilityLabel={rescanning ? 'Cancel scan' : 'Cancel cleaning'} />
-          </View>
-        )}
-        {result && stage === 'complete' && (
-          <View style={styles.actions}>
-            {saved ? (
-              <ActionButton label="Saved to gallery" onPress={() => {}} variant="secondary" disabled accessibilityLabel="Saved to gallery" />
-            ) : (
-              <ActionButton label={saving ? 'Saving…' : 'Save to gallery'} onPress={() => void save()} disabled={saving} busy={saving} />
-            )}
-            <View style={styles.actionRow}>
-              <View style={styles.actionCell}><ActionButton label="Share" onPress={() => void share()} variant="secondary" disabled={sharing} /></View>
-              <View style={styles.actionCell}>
-                <ActionButton label="Scan again" onPress={() => void clean(true)} variant="secondary" accessibilityLabel="Scan the cleaned result again" />
+
+        {batch && (
+          <View style={styles.stage}>
+            <View style={styles.summaryCard}>
+              <Text style={styles.summaryLabel}>{batch.phase === 'done' ? 'Cleaned' : 'This batch'}</Text>
+              <Text style={styles.summaryFigure}>
+                {batch.phase === 'ready' ? counts.total : counts.cleaned}
+                <Text style={styles.summaryOf}>{batch.phase === 'ready' ? ' pictures' : ` of ${counts.total}`}</Text>
+              </Text>
+              <View style={styles.summaryTrack} accessible={false}>
+                <View style={[styles.summaryFill, { width: `${counts.total ? Math.round((counts.finished / counts.total) * 100) : 0}%` }]} />
+              </View>
+              <View style={styles.status} accessibilityLiveRegion="polite">
+                <Text style={styles.summaryStatus}>{batchStatus}</Text>
               </View>
             </View>
-            <ActionButton label="Clean another image" onPress={() => void pickImage()} variant="quiet" />
-          </View>
-        )}
-        {source && stage === 'nothing' && <View style={styles.actions}>{chooseAnother}</View>}
-        {source && stage === 'error' && (
-          <View style={styles.actions}>
-            {canRetry ? (
-              <>
-                <ActionButton label="Try again" onPress={() => void clean(false)} />
-                {chooseAnotherQuiet}
-              </>
-            ) : chooseAnother}
+
+            {(batch.notice || (batch.phase === 'ready' && counts.total > 20)) && (
+              <View style={styles.noteBlock}>
+                {batch.notice ? <Text style={styles.statusNote}>{batch.notice}</Text> : null}
+                {batch.phase === 'ready' && counts.total > 20 ? <Text style={styles.statusNote}>{SERVER_LIMIT_NOTE}</Text> : null}
+              </View>
+            )}
+
+            <View style={styles.listHead}>
+              <Text style={styles.listTitle}>Pictures</Text>
+              {counts.failed > 0 && <Text style={styles.listMeta}>{plural(counts.failed, 'problem')}</Text>}
+            </View>
+            <View style={styles.list}>
+              {batch.items.map((item) => <BatchRow key={item.id} item={item} />)}
+            </View>
+
+            {(batch.phase === 'stopped' || batch.phase === 'done') && (
+              <View style={styles.actions}>
+                {counts.queued > 0 && <ActionButton label={`Continue with ${plural(counts.queued, 'picture')}`} icon="play" onPress={() => void runBatch()} variant="secondary" />}
+                {counts.retryable > 0 && <ActionButton label={`Try ${plural(counts.retryable, 'failed picture')} again`} icon="rotate-ccw" onPress={retryFailed} variant="secondary" />}
+                <ActionButton label="Start a new batch" onPress={startOver} variant="quiet" />
+              </View>
+            )}
           </View>
         )}
 
         <View style={styles.privacy}>
-          <Text style={styles.privacyTitle}>Private by design</Text>
-          <Text style={styles.privacyText}>Your image is processed in memory and is not stored. Only edit media you own or are authorized to use.</Text>
+          <Feather name="shield" size={tokens.icon.sm} color={color.muted} />
+          <Text style={styles.privacyText}>Pictures are cleaned in memory and not stored on the server. Only edit media you own or may use.</Text>
         </View>
       </ScrollView>
+      </BlurTargetView>
+      {dock && <Dock blurTarget={blurTargetRef}>{dock}</Dock>}
     </SafeAreaView>
   );
+}
+
+const ROW_ICON: Record<BatchStatus, { name: IconName; ink: string; wash: string; label: string }> = {
+  queued: { name: 'clock', ink: tokens.color.muted, wash: tokens.color.sunk, label: 'Waiting' },
+  cleaning: { name: 'loader', ink: tokens.color.ink, wash: tokens.color.green, label: 'Cleaning' },
+  cleaned: { name: 'check', ink: tokens.color.success, wash: tokens.color.successWash, label: 'Cleaned' },
+  nothing: { name: 'minus', ink: tokens.color.muted, wash: tokens.color.sunk, label: 'Unchanged' },
+  failed: { name: 'alert-circle', ink: tokens.color.error, wash: tokens.color.errorWash, label: 'Failed' },
+};
+
+/** One picture in a batch: its thumbnail, its name and what happened to it. */
+function BatchRow({ item }: { item: BatchItem }) {
+  const icon = ROW_ICON[item.status];
+  const shown = item.result ?? item.source;
+  return (
+    <View style={styles.row} accessible accessibilityLabel={`${item.source.name}. ${icon.label}. ${item.note}${item.saved ? '. In gallery' : ''}`}>
+      <Image source={{ uri: shown.uri }} style={styles.rowThumb} resizeMode="cover" resizeMethod="resize" alt="" />
+      <View style={styles.rowText}>
+        <Text style={styles.rowName} numberOfLines={1}>{item.source.name}</Text>
+        <Text style={[styles.rowNote, item.status === 'failed' && styles.statusError]} numberOfLines={2}>
+          {item.note}{item.saved ? ', in gallery' : ''}
+        </Text>
+      </View>
+      <View style={[styles.rowBadge, { backgroundColor: icon.wash }]}>
+        {item.status === 'cleaning'
+          ? <ActivityIndicator color={icon.ink} size="small" />
+          : <Feather name={icon.name} size={tokens.icon.sm} color={icon.ink} />}
+      </View>
+    </View>
+  );
+}
+
+/** One sentence on what a ZIP left out, or nothing when it left nothing out. */
+function describeSkips(skips: ZipSkips): string {
+  const parts = [
+    skips.overLimit ? `${plural(skips.overLimit, 'picture')} over the limit of ${MAX_BATCH}` : '',
+    skips.tooLarge ? `${plural(skips.tooLarge, 'picture')} too large to open` : '',
+    skips.unreadable ? `${plural(skips.unreadable, 'picture')} that could not be read` : '',
+  ].filter(Boolean);
+  return parts.length ? `Left out of this ZIP: ${parts.join(', ')}.` : '';
 }
 
 export default function App() {
@@ -788,68 +1621,130 @@ export default function App() {
   return <SafeAreaProvider><AppContent /></SafeAreaProvider>;
 }
 
-const { color, font, size, lineHeight, tracking, space, radius, border, opacity, control, frame, icon, measure } = tokens;
+const { color, font, size, lineHeight, tracking, space, radius, border, opacity, control, frame, icon, measure, elevation } = tokens;
+
+const softShadow = {
+  shadowColor: color.shadow,
+  shadowOpacity: 0.06,
+  shadowRadius: 16,
+  shadowOffset: { width: 0, height: 6 },
+  elevation: elevation.card,
+} as const;
 
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: color.ground },
-  scroll: { paddingHorizontal: space.gutter, paddingTop: space.md, paddingBottom: space.xxl + space.sm, gap: space.xl },
+  blurTarget: { flex: 1, backgroundColor: color.ground },
+  scroll: { paddingHorizontal: space.gutter, paddingTop: space.lg, paddingBottom: space.xxl + space.sm, gap: space.xl },
+  // Room for the floating dock, so the last control never sits under it.
+  scrollDocked: { paddingBottom: control.primary + control.dockPad * 2 + space.xxl * 2 + space.xl },
 
-  bar: { flexDirection: 'row', alignItems: 'center', gap: space.stack },
-  barIcon: { width: icon.bar, height: icon.bar, borderRadius: icon.barRadius },
-  wordmark: { color: color.text, fontFamily: font.display, fontSize: size.title, letterSpacing: tracking.title },
-  barNote: { flex: 1, textAlign: 'right', color: color.muted, fontFamily: font.body, fontSize: size.label },
+  header: {
+    flexDirection: 'row', alignItems: 'center', gap: space.md, minHeight: 64, paddingHorizontal: space.gutter,
+    paddingVertical: space.sm, backgroundColor: color.ground, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: color.rule,
+  },
+  headerText: { flex: 1, gap: 0 },
+  headerNote: { color: color.muted, fontFamily: font.body, fontSize: size.note, lineHeight: lineHeight.small },
+  headerChip: { paddingHorizontal: space.md, paddingVertical: space.xs + space.hair, borderRadius: radius.control, backgroundColor: color.green },
+  headerChipText: { color: color.greenInk, fontFamily: font.bodyMedium, fontSize: size.note },
+  barIcon: { width: control.min - space.xs, height: control.min - space.xs, borderRadius: icon.barRadius + 2 },
+  backButton: {
+    width: control.min, height: control.min, borderRadius: radius.control, backgroundColor: color.surface,
+    alignItems: 'center', justifyContent: 'center', ...softShadow,
+  },
+  wordmark: { color: color.ink, fontFamily: font.display, fontSize: size.title, lineHeight: lineHeight.body + 2, letterSpacing: tracking.title },
 
-  intro: { gap: space.md, paddingTop: space.sm },
-  title: { color: color.text, fontFamily: font.display, fontSize: size.display, lineHeight: lineHeight.display, letterSpacing: tracking.display },
+  intro: { gap: space.md, paddingTop: space.lg },
+  title: { color: color.ink, fontFamily: font.display, fontSize: size.display, lineHeight: lineHeight.display, letterSpacing: tracking.display },
+  titleLight: { fontFamily: font.body },
   lead: { color: color.muted, fontFamily: font.body, fontSize: size.lead, lineHeight: lineHeight.lead, maxWidth: measure.lead },
 
-  stage: { gap: space.md },
-  picture: { width: '100%', maxHeight: frame.max, borderRadius: radius.frame, backgroundColor: color.well },
+  startCards: { gap: space.md },
+  startCard: { borderRadius: radius.card, padding: space.xl, gap: space.xs, minHeight: 188 },
+  startGreen: { backgroundColor: color.green },
+  startPlain: { backgroundColor: color.surface, ...softShadow },
+  startPressed: { opacity: opacity.pressed, transform: [{ scale: 0.99 }] },
+  startTop: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: space.lg },
+  startBadge: { width: icon.badge, height: icon.badge, borderRadius: radius.control, backgroundColor: color.surface, alignItems: 'center', justifyContent: 'center' },
+  startArrow: { width: icon.badge, height: icon.badge, borderRadius: radius.control, backgroundColor: color.surface, alignItems: 'center', justifyContent: 'center' },
+  startBadgePlain: { backgroundColor: color.green },
+  startArrowPlain: { backgroundColor: color.ink },
+  startTitle: { fontFamily: font.display, fontSize: size.card, lineHeight: lineHeight.card, letterSpacing: tracking.title },
+  startText: { fontFamily: font.body, fontSize: size.body, lineHeight: lineHeight.body },
+  startDetail: { fontFamily: font.body, fontSize: size.note, lineHeight: lineHeight.small, marginTop: space.sm, opacity: 0.8 },
+
+  stage: { gap: space.lg },
+  frameCard: { backgroundColor: color.surface, borderRadius: radius.card, padding: space.md, gap: space.md, ...softShadow },
+  picture: { width: '100%', maxHeight: frame.max, borderRadius: radius.frame, backgroundColor: color.sunk },
   pictureHold: { borderRadius: radius.frame },
   pictureHoldPressed: { opacity: 1 },
   pictureFallback: { height: frame.fallback },
-  empty: {
-    minHeight: control.empty, borderRadius: radius.frame, borderWidth: border.dashed, borderStyle: 'dashed', borderColor: color.ruleStrong,
-    backgroundColor: color.well, alignItems: 'center', justifyContent: 'center', gap: space.sm, padding: space.xl,
-  },
-  plusRing: { width: icon.plus, height: icon.plus, borderRadius: radius.pill, backgroundColor: color.accent, alignItems: 'center', justifyContent: 'center', marginBottom: space.sm },
-  plusBarH: { position: 'absolute', width: icon.plusBar, height: icon.plusStroke, borderRadius: radius.pill, backgroundColor: color.onAccent },
-  plusBarV: { position: 'absolute', width: icon.plusStroke, height: icon.plusBar, borderRadius: radius.pill, backgroundColor: color.onAccent },
-  emptyTitle: { color: color.text, fontFamily: font.display, fontSize: size.title },
-  emptyText: { color: color.muted, fontFamily: font.body, fontSize: size.label },
 
-  stageFoot: { gap: space.md },
-  segment: { alignSelf: 'flex-start', flexDirection: 'row', padding: space.segment, gap: space.hair, borderRadius: radius.pill, backgroundColor: color.raised },
-  segmentItem: { minHeight: control.tab, minWidth: control.tabWidth, paddingHorizontal: space.lg, borderRadius: radius.pill, alignItems: 'center', justifyContent: 'center' },
-  segmentItemActive: { backgroundColor: color.text },
+  segment: { alignSelf: 'center', flexDirection: 'row', padding: space.segment, gap: space.hair, borderRadius: radius.control, backgroundColor: color.sunk },
+  segmentItem: { minHeight: control.tab, minWidth: control.tabWidth, paddingHorizontal: space.lg, borderRadius: radius.control, alignItems: 'center', justifyContent: 'center' },
+  segmentItemActive: { backgroundColor: color.ink },
   segmentPressed: { opacity: opacity.pressed },
   segmentText: { color: color.muted, fontFamily: font.bodyMedium, fontSize: size.label },
-  segmentTextActive: { color: color.ground },
-  statusBlock: { gap: space.xs },
+  segmentTextActive: { color: color.onInk },
+
+  statusBlock: { gap: space.xs, paddingHorizontal: space.xs },
+  fileName: { color: color.ink, fontFamily: font.bodyMedium, fontSize: size.body },
   status: { minHeight: control.status, gap: space.xs },
   statusText: { color: color.muted, fontFamily: font.body, fontSize: size.label, lineHeight: lineHeight.body },
   statusError: { color: color.error },
   statusNote: { color: color.muted, fontFamily: font.body, fontSize: size.label, lineHeight: lineHeight.body },
 
+  summaryCard: { backgroundColor: color.green, borderRadius: radius.card, padding: space.xl, gap: space.sm },
+  summaryLabel: { color: color.greenInk, fontFamily: font.body, fontSize: size.label },
+  summaryFigure: { color: color.ink, fontFamily: font.display, fontSize: size.display, lineHeight: lineHeight.display, letterSpacing: tracking.display },
+  summaryOf: { fontFamily: font.body, fontSize: size.title, letterSpacing: 0, color: color.greenInk },
+  summaryTrack: { height: 6, borderRadius: radius.control, backgroundColor: color.surface, overflow: 'hidden', marginVertical: space.xs },
+  summaryFill: { height: '100%', borderRadius: radius.control, backgroundColor: color.ink },
+  summaryStatus: { color: color.greenInk, fontFamily: font.body, fontSize: size.label, lineHeight: lineHeight.body },
+  noteBlock: { gap: space.xs, paddingHorizontal: space.xs },
+
+  listHead: { flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between', paddingHorizontal: space.xs, marginTop: space.xs },
+  listTitle: { color: color.ink, fontFamily: font.display, fontSize: size.title, letterSpacing: tracking.title },
+  listMeta: { color: color.error, fontFamily: font.body, fontSize: size.label },
+  list: { backgroundColor: color.surface, borderRadius: radius.card, paddingVertical: space.sm, ...softShadow },
+  row: { flexDirection: 'row', alignItems: 'center', gap: space.md, paddingHorizontal: space.lg, paddingVertical: space.stack },
+  rowThumb: { width: icon.thumb, height: icon.thumb, borderRadius: radius.thumb, backgroundColor: color.sunk },
+  rowText: { flex: 1, gap: space.hair },
+  rowName: { color: color.ink, fontFamily: font.bodyMedium, fontSize: size.body },
+  rowNote: { color: color.muted, fontFamily: font.body, fontSize: size.note, lineHeight: lineHeight.small },
+  rowBadge: { width: 36, height: 36, borderRadius: radius.control, alignItems: 'center', justifyContent: 'center' },
+
   actions: { gap: space.stack },
-  actionRow: { flexDirection: 'row', gap: space.stack },
-  actionCell: { flex: 1 },
-  button: { minHeight: control.primary, borderRadius: radius.control, backgroundColor: color.accent, alignItems: 'center', justifyContent: 'center', paddingHorizontal: space.lg },
-  buttonSecondary: { backgroundColor: color.raised, borderWidth: 1, borderColor: color.rule },
+  button: { minHeight: control.primary, borderRadius: radius.control, backgroundColor: color.ink, alignItems: 'center', justifyContent: 'center', paddingHorizontal: space.xl },
+  buttonSecondary: { backgroundColor: color.surface, borderWidth: 1, borderColor: color.rule },
   buttonQuiet: { minHeight: control.min, backgroundColor: color.none },
-  buttonBusy: { backgroundColor: color.accentPressed },
-  buttonPrimaryPressed: { backgroundColor: color.accentPressed, transform: [{ scale: 0.985 }] },
-  buttonOtherPressed: { opacity: opacity.pressedOther },
+  buttonBusy: { backgroundColor: color.inkPressed },
+  buttonPrimaryPressed: { backgroundColor: color.inkPressed, transform: [{ scale: 0.985 }] },
+  buttonOtherPressed: { opacity: opacity.pressed },
   buttonInner: { flexDirection: 'row', alignItems: 'center', gap: space.sm },
-  buttonText: { color: color.onAccent, fontFamily: font.bodyMedium, fontSize: size.body },
-  buttonTextOther: { color: color.text },
-  buttonTextQuiet: { color: color.accentText },
+  buttonText: { color: color.onInk, fontFamily: font.bodyMedium, fontSize: size.body },
+  buttonTextOther: { color: color.ink },
+
+  dockWrap: { position: 'absolute', left: 0, right: 0, bottom: 0, paddingHorizontal: space.lg },
+  // The shadow sits on an outer view, since the glass clips to its rounded corners.
+  dockShadow: {
+    borderRadius: radius.card, shadowColor: color.shadow, shadowOpacity: 0.12, shadowRadius: 24,
+    shadowOffset: { width: 0, height: 10 }, elevation: elevation.dock, backgroundColor: color.none,
+  },
+  dock: {
+    flexDirection: 'row', alignItems: 'center', gap: space.sm, padding: control.dockPad, borderRadius: radius.card,
+    overflow: 'hidden', borderWidth: 1, borderColor: color.glassEdge,
+  },
+  dockGlass: { ...StyleSheet.absoluteFill, backgroundColor: color.glass },
+  dockFill: { flex: 1 },
+  dockButton: { minWidth: control.iconButton + space.sm, minHeight: control.primary, alignItems: 'center', justifyContent: 'center', gap: space.hair, borderRadius: radius.row, paddingHorizontal: space.xs },
+  dockButtonPressed: { opacity: opacity.pressed },
+  dockIcon: { height: 26, alignItems: 'center', justifyContent: 'center' },
+  dockLabel: { color: color.ink, fontFamily: font.body, fontSize: size.note },
 
   pressed: { opacity: opacity.pressed },
-  focused: { borderWidth: border.focus, borderColor: color.accentText },
+  focused: { borderWidth: border.focus, borderColor: color.focus },
   disabled: { opacity: opacity.disabled },
 
-  privacy: { marginTop: space.sm, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: color.ruleStrong, paddingTop: space.lg, gap: space.xs },
-  privacyTitle: { color: color.text, fontFamily: font.bodyMedium, fontSize: size.label },
-  privacyText: { color: color.muted, fontFamily: font.body, fontSize: size.label, lineHeight: lineHeight.small },
+  privacy: { flexDirection: 'row', gap: space.sm, alignItems: 'flex-start', paddingHorizontal: space.xs, paddingTop: space.sm },
+  privacyText: { flex: 1, color: color.muted, fontFamily: font.body, fontSize: size.note, lineHeight: lineHeight.small },
 });

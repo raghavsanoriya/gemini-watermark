@@ -1,13 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <defs>
-    <radialGradient id="cap" cx="50%" cy="22%" r="80%">
-      <stop offset="0" stop-color="#d4744f"/>
-      <stop offset="0.5" stop-color="#b8472b"/>
-      <stop offset="1" stop-color="#8a2f1c"/>
-    </radialGradient>
-  </defs>
-  <rect width="1024" height="1024" rx="224" fill="#101116"/>
-  <circle cx="512" cy="512" r="390" fill="url(#cap)"/>
-  <path d="M512 255c22 129 54 161 183 183v11c-129 22-161 54-183 183-22-129-54-161-183-183v-11c129-22 161-54 183-183Z" fill="#fcf8f2"/>
-  <circle cx="674" cy="674" r="42" fill="#fcf8f2"/>
+  <defs><clipPath id="after"><path d="M1024 0V1024H0Z"/></clipPath></defs>
+  <rect width="1024" height="1024" rx="224" fill="#111214"/>
+  <g transform="translate(512 512) scale(1.35) translate(-512 -512)">
+  <path d="M512 292c26 151 63 188 214 214v12c-151 26-188 63-214 214-26-151-63-188-214-214v-12c151-26 188-63 214-214Z" fill="#cfe9d6"/>
+  <path d="M512 292c26 151 63 188 214 214v12c-151 26-188 63-214 214-26-151-63-188-214-214v-12c151-26 188-63 214-214Z" fill="#6fbf86" clip-path="url(#after)"/>
+  <path d="M262 762L762 262" stroke="#111214" stroke-width="30"/>
+  </g>
 </svg>
