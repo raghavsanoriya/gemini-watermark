@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentRef, RefObject } from 'react';
 import type { ReactNode } from 'react';
-import { ActivityIndicator, Alert, Image, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { ActivityIndicator, Alert, Image, Linking, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import type { StyleProp, ViewStyle } from 'react-native';
 import { fetch } from 'expo/fetch';
 import Feather from '@expo/vector-icons/Feather';
@@ -18,6 +18,7 @@ import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BlendMode, ImageFormat, Skia } from '@shopify/react-native-skia';
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import appIcon from './assets/icon.png';
 import cabinetGroteskBold from './assets/fonts/CabinetGrotesk-Bold.ttf';
 import ranadeMedium from './assets/fonts/Ranade-Medium.ttf';
@@ -40,10 +41,12 @@ const FALLBACK_WIDTHS = [3072, 2400];
  * src/lib/upload-corner.ts; keep the two in step.
  */
 const UPLOAD_CORNER_MIN = 768;
-/** Formats whose pixels match their stored layout (no camera rotation flag), so a corner pastes back exactly. */
+/** Formats whose pixels match their stored layout (no camera rotation flag), so a corner pastes back into the file itself. */
 const CORNER_TYPES = ['image/png', 'image/webp'];
 /** Covers the upload, the server's work and the download of the cleaned image. */
 const CLEAN_TIMEOUT_MS = 65_000;
+const KEEP_AWAKE_TAG = 'gemclean-cleaning';
+const PRIVACY_URL = 'https://raghavsanoriya.github.io/gemini-watermark/privacy/';
 /** Pictures in one batch, from the gallery or a ZIP. */
 const MAX_BATCH = 50;
 /** The ZIP file itself, checked before it is read. */
@@ -207,7 +210,7 @@ type Run = { controller: AbortController; reason: 'user' | 'timeout' | null };
 
 type CleanOutcome =
   | { kind: 'cleaned'; image: LocalImage; markCount: number | null }
-  | { kind: 'nothing'; unsafe: boolean };
+  | { kind: 'nothing'; unsafe: boolean; viaCorner?: boolean };
 
 /** A Pressable with every state drawn: rest, pressed, focused (hardware keyboard, D-pad), disabled. */
 function Control({
@@ -553,21 +556,59 @@ function rowFailure(error: unknown, timedOut: boolean): string {
   return 'Could not be cleaned';
 }
 
+/** A corner upload: what is sent, where it sits, and the full picture it is pasted back into. */
+type CornerPlan = { image: LocalImage; corner: UploadCorner; base: string; baseIsCopy: boolean };
+
 /**
- * For a PNG or WebP over the upload limit, cuts out the bottom-right corner that holds Gemini's
- * mark as a lossless PNG. Only that corner is sent; the cleaned corner is pasted back into the
- * untouched original, so a large picture keeps its full size and every pixel outside the mark.
- * Returns null when this does not apply or the corner is still too big, and the whole-picture
+ * For a picture over the upload limit, cuts out the bottom-right corner that holds Gemini's mark as
+ * a lossless PNG. Only that corner is sent; the cleaned corner is pasted back into the full picture,
+ * so a large picture keeps its full size and every pixel outside the mark.
+ *
+ * A PNG or WebP is used as it is. Any other format (JPEG, HEIC) is first drawn upright into a
+ * lossless PNG copy, so a camera rotation flag cannot put the corner in the wrong place; that copy
+ * is the picture the corner goes back into. Returns null when this does not apply (a picture under
+ * the limit, or over the server's pixel cap) or the corner is still too big, and the whole-picture
  * preparation below is used instead.
  */
-async function prepareCorner(image: LocalImage, isCancelled: () => boolean, onPreparing: () => void): Promise<{ image: LocalImage; corner: UploadCorner } | null> {
-  const width = image.width ?? 0;
-  const height = image.height ?? 0;
-  if (!CORNER_TYPES.includes(image.mimeType) || !width || !height || image.size <= MAX_UPLOAD_BYTES || width * height > MAX_UPLOAD_PIXELS) return null;
+async function prepareCorner(image: LocalImage, isCancelled: () => boolean, onPreparing: () => void): Promise<CornerPlan | null> {
+  const knownPixels = (image.width ?? 0) * (image.height ?? 0);
+  if (image.size <= MAX_UPLOAD_BYTES) return null;
+  if (knownPixels > MAX_UPLOAD_PIXELS) return null;
   onPreparing();
+
+  let base = image.uri;
+  let baseIsCopy = false;
+  let width = image.width ?? 0;
+  let height = image.height ?? 0;
+  const dropCopy = () => {
+    if (baseIsCopy) deleteQuietly(base);
+  };
+  if (!CORNER_TYPES.includes(image.mimeType) || !width || !height) {
+    const context = ImageManipulator.manipulate(image.uri);
+    let full: ImageRef | null = null;
+    try {
+      full = await context.renderAsync();
+      if (isCancelled()) throw new Cancelled();
+      if (full.width * full.height > MAX_UPLOAD_PIXELS) return null;
+      const saved = await full.saveAsync({ format: SaveFormat.PNG, compress: 1 });
+      base = saved.uri;
+      baseIsCopy = true;
+      width = full.width;
+      height = full.height;
+      if (isCancelled()) {
+        dropCopy();
+        throw new Cancelled();
+      }
+    } finally {
+      releaseQuietly(full);
+      releaseQuietly(context);
+    }
+  }
+
   const corner = markCorner(width, height);
-  const context = ImageManipulator.manipulate(image.uri);
+  const context = ImageManipulator.manipulate(base);
   let cropped: ImageRef | null = null;
+  let kept = false;
   try {
     context.crop({ originX: corner.left, originY: corner.top, width: corner.width, height: corner.height });
     cropped = await context.renderAsync();
@@ -589,11 +630,18 @@ async function prepareCorner(image: LocalImage, isCancelled: () => boolean, onPr
       deleteQuietly(saved.uri);
       return null;
     }
-    const baseName = image.name.replace(/\.[^.]+$/, '');
-    return { image: { uri: saved.uri, name: `${baseName}-corner.png`, mimeType: 'image/png', size, width: corner.width, height: corner.height }, corner };
+    const baseName = image.name.replace(/.[^.]+$/, '');
+    kept = true;
+    return {
+      image: { uri: saved.uri, name: `${baseName}-corner.png`, mimeType: 'image/png', size, width: corner.width, height: corner.height },
+      corner,
+      base,
+      baseIsCopy,
+    };
   } finally {
     releaseQuietly(cropped);
     releaseQuietly(context);
+    if (!kept) dropCopy();
   }
 }
 
@@ -705,12 +753,23 @@ async function prepareUpload(image: LocalImage, isCancelled: () => boolean, onPr
  * throws `Cancelled`, a `PlainError` (a `RateLimited` on 429) or an `aborted` Error otherwise.
  */
 async function cleanImage(input: LocalImage, run: Run, current: () => boolean, onPreparing: () => void): Promise<CleanOutcome | null> {
+  const first = await cleanOnce(input, run, current, onPreparing, true);
+  // A large picture is sent as its marked corner. If that corner holds no mark, the mark may sit
+  // elsewhere (a collage, a cropped picture), so the whole picture is scanned too.
+  if (first?.kind === 'nothing' && first.viaCorner && !first.unsafe && current()) {
+    return cleanOnce(input, run, current, onPreparing, false);
+  }
+  return first;
+}
+
+async function cleanOnce(input: LocalImage, run: Run, current: () => boolean, onPreparing: () => void, allowCorner: boolean): Promise<CleanOutcome | null> {
   let upload: LocalImage | null = null;
   let corner: UploadCorner | null = null;
+  let cornerPlan: CornerPlan | null = null;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     try {
-      const cornerPlan = await prepareCorner(input, () => !current(), onPreparing);
+      cornerPlan = allowCorner ? await prepareCorner(input, () => !current(), onPreparing) : null;
       if (cornerPlan) {
         upload = cornerPlan.image;
         corner = cornerPlan.corner;
@@ -762,7 +821,7 @@ async function cleanImage(input: LocalImage, run: Run, current: () => boolean, o
       const body = await response.json().catch(() => null) as { applied?: unknown; repairMode?: unknown } | null;
       if (!current()) return null;
       if (body?.applied !== false) throw new PlainError('The image could not be cleaned. Try again in a moment.');
-      return { kind: 'nothing', unsafe: body.repairMode === 'unchanged-unsafe' };
+      return { kind: 'nothing', unsafe: body.repairMode === 'unchanged-unsafe', viaCorner: !!corner };
     }
 
     // The API answers a clean with image/png; anything else (an HTML error page, an empty body) is not a result.
@@ -786,7 +845,7 @@ async function cleanImage(input: LocalImage, run: Run, current: () => boolean, o
     if (corner) {
       let pasted: Uint8Array | null = null;
       try {
-        pasted = await pasteCorner(input.uri, bytes, corner);
+        pasted = await pasteCorner(cornerPlan?.base ?? input.uri, bytes, corner);
       } catch {
         pasted = null;
       }
@@ -820,6 +879,7 @@ async function cleanImage(input: LocalImage, run: Run, current: () => boolean, o
     clearTimeout(timeout);
     // The prepared copy is only needed for the upload; the picked picture itself is never touched.
     if (upload && upload.uri !== input.uri) deleteQuietly(upload.uri);
+    if (cornerPlan?.baseIsCopy) deleteQuietly(cornerPlan.base);
   }
 }
 
@@ -875,6 +935,17 @@ function AppContent() {
     batchRunRef.current?.controller.abort();
     itemRunRef.current?.controller.abort();
   }, []);
+
+  // The screen stays on while a picture or a batch is being cleaned: Android pauses the app when
+  // the screen sleeps, which would stall a long batch halfway. It is released as soon as work ends.
+  const working = stage === 'cleaning' || batch?.phase === 'running' || batch?.phase === 'waiting';
+  useEffect(() => {
+    if (!working) return;
+    activateKeepAwakeAsync(KEEP_AWAKE_TAG).catch(() => undefined);
+    return () => {
+      deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => undefined);
+    };
+  }, [working]);
 
   // A paused batch shows its countdown, a second at a time, only while it waits.
   const waiting = batch?.phase === 'waiting';
@@ -972,7 +1043,7 @@ function AppContent() {
     setShowing('before');
     setStage('ready');
     setCanRetry(true);
-    say('Ready to scan the full picture.');
+    say('Ready to scan for Gemini marks.');
   };
 
   const openBatch = (images: LocalImage[], notice: string, folderUri: string | null) => {
@@ -1120,7 +1191,7 @@ function AppContent() {
     setHolding(false);
     setStage('cleaning');
     setCanRetry(true);
-    say(again ? 'Scanning the cleaned result again…' : 'Scanning the full picture for Gemini marks…');
+    say(again ? 'Scanning the cleaned result again…' : 'Scanning for Gemini marks…');
 
     try {
       const outcome = await cleanImage(input, run, current, () => say('Preparing the image for secure upload…'));
@@ -1543,7 +1614,7 @@ function AppContent() {
                 <Text>every mark.{'\n'}</Text>
                 <Text style={styles.titleLight}>Keep the picture.</Text>
               </Text>
-              <Text style={styles.lead}>Scans each full picture for one or more visible Gemini marks.</Text>
+              <Text style={styles.lead}>Finds and removes visible Gemini marks, one or several per picture.</Text>
             </View>
             <View style={styles.startCards}>
               <StartCard
@@ -1689,7 +1760,10 @@ function AppContent() {
 
         <View style={styles.privacy}>
           <Feather name="shield" size={tokens.icon.sm} color={color.muted} />
-          <Text style={styles.privacyText}>Pictures are cleaned in memory and not stored on the server. Only edit media you own or may use.</Text>
+          <Text style={styles.privacyText}>
+            Pictures are cleaned in memory and not stored on the server. Only edit media you own or may use.{' '}
+            <Text style={styles.privacyLink} accessibilityRole="link" onPress={() => void Linking.openURL(PRIVACY_URL)}>Privacy policy</Text>
+          </Text>
         </View>
       </ScrollView>
       </BlurTargetView>
@@ -1876,4 +1950,5 @@ const styles = StyleSheet.create({
 
   privacy: { flexDirection: 'row', gap: space.sm, alignItems: 'flex-start', paddingHorizontal: space.xs, paddingTop: space.sm },
   privacyText: { flex: 1, color: color.muted, fontFamily: font.body, fontSize: size.note, lineHeight: lineHeight.small },
+  privacyLink: { color: color.ink, textDecorationLine: 'underline' },
 });

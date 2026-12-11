@@ -15,8 +15,20 @@ import type { RepairQuality } from '@/types/media';
 const TINY_MARK_SIZE = 18;
 /** The sizes Gemini stamps its sparkle at (0.5K/1K pictures and 2K/4K pictures). */
 const GEMINI_MARK_SIZES = new Set([48, 96]);
+/** A corner match this strong in both shape and outline is a real mark, not a look-alike. */
+const CLEAR_MARK_SCORE = 0.9;
+const CLEAR_MARK_EDGE = 0.5;
+
+/** An unmistakable standard-size Gemini mark where Gemini places it, safe to remove without the catalog. */
+function isClearStandardMark(image: { width: number; height: number }, match: TemplateMatch): boolean {
+  return GEMINI_MARK_SIZES.has(match.position.width)
+    && match.score >= CLEAR_MARK_SCORE
+    && match.edgeScore >= CLEAR_MARK_EDGE
+    && isGeminiPlacement(image.width, image.height, match.position);
+}
 import {
   hasMarkEvidence,
+  isGeminiPlacement,
   locateMarkAnywhereByTemplate,
   locateMarkByTemplate,
   markScore,
@@ -78,6 +90,7 @@ function overlapsKnownMark(position: Position, known: Position[]): boolean {
 async function cleanOneMark(
   input: PixelImageData,
   options: CleanImageOptions = {},
+  followUp = false,
 ): Promise<ImageDataRemovalResult> {
   const original = { width: input.width, height: input.height, data: new Uint8ClampedArray(input.data) };
   const copy = (): PixelImageData => ({ width: original.width, height: original.height, data: new Uint8ClampedArray(original.data) });
@@ -86,12 +99,16 @@ async function cleanOneMark(
     aggressiveLocatedFallback: true,
     locatedAggressiveRemoval: true,
   });
-  // The free corner search runs at most once.
+  // The free corner search runs at most once, and the full-picture search only if it misses.
+  let cornerSearched: TemplateMatch | null | undefined;
+  const cornerSearch = async () => {
+    if (cornerSearched === undefined) cornerSearched = await locateMarkByTemplate(original);
+    return cornerSearched;
+  };
   let searched: TemplateMatch | null | undefined;
   const search = async () => {
     if (searched !== undefined) return searched;
-    const corner = await locateMarkByTemplate(original);
-    searched = corner ?? await locateMarkAnywhereByTemplate(original);
+    searched = (await cornerSearch()) ?? await locateMarkAnywhereByTemplate(original);
     return searched;
   };
 
@@ -131,31 +148,47 @@ async function cleanOneMark(
     return { located: found, result: repairDetectedResidual(original, found) };
   };
 
-  // Cheapest first: the catalog's known offsets (~0.2 s), then the panorama layout, then the free
-  // corner search (~1 s), and only then the library's adaptive search, which costs several seconds
-  // on a large photo and is rarely the one that finds a mark the corner search missed.
-  const quick = runCatalog('never');
-  let found = await acceptCatalog(quick);
-  let last = quick;
+  // Fastest first: an unmistakable standard mark where Gemini puts it, from the corner search
+  // (~1 s). The catalog's own pass usually takes a fraction of a second but can take 15 s on a
+  // textured 1K photo, where it relocates its small anchor. Anything less clear-cut, including the
+  // newer 2K mark shape the search does not know, still goes to the catalog.
+  let found: Located | null = null;
+  const corner = await cornerSearch();
+  if (corner && isClearStandardMark(original, corner)) found = await fromSearch(corner);
+  // Then the catalog's known offsets, the panorama layout, the free search, and only then the
+  // library's adaptive search, which costs several seconds on a large photo and is rarely the one
+  // that finds a mark the corner search missed.
+  let last: ImageDataRemovalResult | null = null;
   if (!found) {
-    const panorama = tryPanoramaImageFallback(copy(), removeWatermarkFromImageDataSync);
-    if (panorama && (!panorama.meta.position || await hasMarkEvidence(original, panorama.meta.position))) {
-      found = { located: { imageData: copy(), meta: { ...quick.meta, applied: false } as typeof quick.meta }, result: panorama };
+    const quick = runCatalog('never');
+    last = quick;
+    found = await acceptCatalog(quick);
+    if (!found) {
+      const panorama = tryPanoramaImageFallback(copy(), removeWatermarkFromImageDataSync);
+      if (panorama && (!panorama.meta.position || await hasMarkEvidence(original, panorama.meta.position))) {
+        found = { located: { imageData: copy(), meta: { ...quick.meta, applied: false } as typeof quick.meta }, result: panorama };
+      }
     }
   }
   if (!found) found = await fromSearch(await search());
-  if (!found) {
+  // A follow-up pass looks for another mark (collages) in an already-cleaned picture. The adaptive
+  // search costs 2-7 s there and, after the catalog, corner and full-picture searches all came up
+  // empty, it has not found one; the first pass still runs it.
+  if (!found && !followUp) {
     last = runCatalog('auto');
     found = await acceptCatalog(last);
   }
   // Built only when nothing was found: a full-size copy is ~4 bytes per pixel of memory.
-  const untouched = (): ImageDataRemovalResult => ({
-    imageData: copy(),
-    meta: last.meta.applied
-      ? { ...last.meta, applied: false, skipReason: 'no-mark-evidence', position: null, size: null } as typeof last.meta
-      : last.meta,
-  });
-  if (!found) return untouched();
+  if (!found) {
+    // The catalog always ran when nothing was found, so `last` is set here.
+    const meta = last!.meta;
+    return {
+      imageData: copy(),
+      meta: meta.applied
+        ? { ...meta, applied: false, skipReason: 'no-mark-evidence', position: null, size: null } as typeof meta
+        : meta,
+    };
+  }
   // A removal at the wrong opacity leaves a light or dark sparkle; redo it at the gain that clears it.
   const refined = await refineRemovalGain(original, found.located);
   if (refined !== found.located) found = { located: refined, result: repairDetectedResidual(original, refined) };
@@ -226,7 +259,7 @@ export async function cleanImageData(
   const positions: Position[] = [];
 
   for (let pass = 0; pass < MAX_MARKS_PER_IMAGE; pass += 1) {
-    const result = await cleanOneMark(current, options);
+    const result = await cleanOneMark(current, options, pass > 0);
     lastAttempt = result;
     const position = result.meta.position;
     if (!result.meta.applied || !position || overlapsKnownMark(position, positions)) break;
