@@ -89,8 +89,8 @@
 .flow-preview-meta { padding:0 var(--space-sm) var(--space-sm); }
 .flow-preview-meta .meta-panel:empty { display:none; }
 .flow-download-one { margin:var(--space-xs) 0 0 auto; padding:0; color:var(--c-cfd2d8); background:transparent; border:0; display:flex; align-items:center; gap:var(--space-2xs); cursor:pointer; font-size:9px; }
-.flow-batch-bar { position:sticky; bottom:10px; z-index:4; margin-top:var(--space-md); padding:var(--space-sm); border:1px solid var(--c-ffffff1c); border-radius:13px; background:var(--c-101219ed); backdrop-filter:blur(12px); display:flex; align-items:center; justify-content:flex-end; gap:var(--space-xs); box-shadow:0 12px 35px var(--c-0006); }
-.flow-batch-bar>div { min-width:0; margin-right:auto; }
+.flow-batch-bar { position:sticky; bottom:10px; z-index:4; margin-top:var(--space-md); padding:var(--space-sm); border:1px solid var(--c-ffffff1c); border-radius:13px; background:var(--c-101219ed); backdrop-filter:blur(12px); display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:var(--space-xs); box-shadow:0 12px 35px var(--c-0006); }
+.flow-batch-bar>div { flex:1 1 220px; min-width:min(220px,100%); margin-right:auto; text-align:left; }
 .flow-batch-bar b { color:var(--c-b9bbc2); font-size:10px; font-weight:500; }
 .flow-overall { width:min(380px,45vw); height:4px; margin-top:var(--space-2xs); background:var(--c-ffffff16); border-radius:99px; overflow:hidden; }
 .flow-overall i { display:block; width:100%; height:100%; background:var(--lime); transform-origin:left center; transition:transform .18s; }
