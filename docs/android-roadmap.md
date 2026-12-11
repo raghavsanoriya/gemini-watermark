@@ -34,6 +34,7 @@ The test marks are stamped with the engine's own alpha maps. Real Gemini downloa
 
 1. Build the APK from `main` and install it on the emulator. Clean the Phase 1 images as single files, as a batch, and from a ZIP, and save to the gallery and to a folder. Check every output.
 2. Remove the quality loss on large pictures: send big PNGs at full size (raise the server limit, or split the picture so only the mark area is sent and the rest is kept on the phone) instead of re-encoding or shrinking the whole picture.
+   **Done in code (2026-12-12), not yet in a release build:** a PNG or WebP over 4 MB is sent as its bottom-right corner only (at least 768 px, `src/lib/upload-corner.ts`), with the full size and the corner's offset. The server cleans it in a full-size frame, so the mark is predicted at its real spot, and returns the corner; the app pastes it back with Skia. Checked in Expo Go against a local server: a 4.2 MB 2752×1536 PNG came back at full size with the mark gone and every pixel outside it unchanged. Large JPEGs still use the old path (re-encode, then shrink). The app needs a new APK (Skia is native) after the server change is deployed.
 3. Make every failure clear (offline, timeout, rate-limited, no mark found, unsafe to repair), so the person always knows whether their picture was cleaned.
 
 *Done when:* all Phase 1 images clean correctly through the installed APK, at their original size and format.

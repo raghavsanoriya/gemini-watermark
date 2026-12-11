@@ -5,7 +5,8 @@ import { serverConfig } from './config';
 import { HttpError } from './http';
 import { positiveNumber } from './config';
 import { clientAddress, rateLimitEntryCount, resetRateLimitsForTests, takeRateLimit } from './rate-limit';
-import { readUploadedFile } from './upload';
+import { readUpload, readUploadedFile } from './upload';
+import { markCorner } from '@/lib/upload-corner';
 // @ts-expect-error The calibrated alpha maps are internal to the library; tests only use them to stamp a real mark.
 import { getEmbeddedAlphaMap } from '../../node_modules/@pilio/gemini-watermark-remover/src/core/embeddedAlphaMaps.js';
 
@@ -49,6 +50,54 @@ describe('server cleaning (in memory)', () => {
     }
     expect(maxError).toBeLessThan(6);
   }, 60_000);
+
+  it('cleans the marked corner of a large picture in place and returns only that corner', async () => {
+    // A 2K Gemini picture: 96px mark, 64px margins. Only its corner is uploaded.
+    const width = 2752;
+    const height = 1536;
+    const size = 96;
+    const pixels = Buffer.alloc(width * height * 3);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const index = (y * width + x) * 3;
+        pixels[index] = 40 + (x * 150) / width;
+        pixels[index + 1] = 60 + (y * 120) / height;
+        pixels[index + 2] = 110 + ((x * 7 + y * 3) % 23);
+      }
+    }
+    const clean = Buffer.from(pixels);
+    const markX = width - 64 - size;
+    const markY = height - 64 - size;
+    const alpha = getEmbeddedAlphaMap(size) as Float32Array;
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const a = alpha[y * size + x];
+        const index = ((markY + y) * width + markX + x) * 3;
+        for (let channel = 0; channel < 3; channel += 1) pixels[index + channel] = Math.round(a * 255 + (1 - a) * pixels[index + channel]);
+      }
+    }
+    const corner = markCorner(width, height);
+    const cornerBytes = await sharp(pixels, { raw: { width, height, channels: 3 } }).extract(corner).png().toBuffer();
+
+    const outcome = await cleanUploadedImage(new File([new Uint8Array(cornerBytes)], 'corner.png', { type: 'image/png' }),
+      { width, height, left: corner.left, top: corner.top });
+    expect(outcome.applied).toBe(true);
+    const { data, info } = await sharp(outcome.png!).raw().toBuffer({ resolveWithObject: true });
+    expect([info.width, info.height]).toEqual([corner.width, corner.height]);
+    let maxError = 0;
+    for (let y = markY; y < markY + size; y += 1) {
+      for (let x = markX; x < markX + size; x += 1) {
+        const local = ((y - corner.top) * info.width + x - corner.left) * info.channels;
+        for (let channel = 0; channel < 3; channel += 1) maxError = Math.max(maxError, Math.abs(data[local + channel] - clean[(y * width + x) * 3 + channel]));
+      }
+    }
+    expect(maxError).toBeLessThan(6);
+
+    await expect(cleanUploadedImage(new File([new Uint8Array(cornerBytes)], 'corner.png', { type: 'image/png' }),
+      { width: 500, height: 500, left: 0, top: 0 })).rejects.toMatchObject({ status: 400 });
+    await expect(cleanUploadedImage(new File([new Uint8Array(cornerBytes)], 'corner.png', { type: 'image/png' }),
+      { width: 10_000, height: 10_000, left: 0, top: 0 })).rejects.toMatchObject({ status: 413 });
+  }, 120_000);
 
   it('reports images without a mark instead of returning a copy', async () => {
     const outcome = await cleanUploadedImage(await png(Buffer.alloc(64 * 64 * 3, 120), 64, 64, 'plain.png'));
@@ -108,6 +157,20 @@ describe('upload body', () => {
     } as RequestInit);
     await expect(readUploadedFile(request, 256 * 1024)).rejects.toMatchObject({ status: 413 });
     expect(pulled).toBeLessThan(20);
+  });
+
+  it('reads the frame of an uploaded corner, and refuses a partial or malformed one', async () => {
+    const body = (fields: Record<string, string>) => {
+      const data = new FormData();
+      data.append('file', new File([new Uint8Array(10)], 'a.png', { type: 'image/png' }));
+      for (const [name, value] of Object.entries(fields)) data.append(name, value);
+      return new Request('http://x/', { method: 'POST', body: data });
+    };
+    expect((await readUpload(body({}), 4096)).frame).toBeNull();
+    expect((await readUpload(body({ frameWidth: '2752', frameHeight: '1536', cropLeft: '2064', cropTop: '768' }), 4096)).frame)
+      .toEqual({ width: 2752, height: 1536, left: 2064, top: 768 });
+    await expect(readUpload(body({ frameWidth: '2752' }), 4096)).rejects.toMatchObject({ status: 400 });
+    await expect(readUpload(body({ frameWidth: '-1', frameHeight: '1', cropLeft: '0', cropTop: '0' }), 4096)).rejects.toMatchObject({ status: 400 });
   });
 
   it('asks for a file field', async () => {

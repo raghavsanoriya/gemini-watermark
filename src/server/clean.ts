@@ -2,6 +2,7 @@ import sharp, { type Metadata } from 'sharp';
 import { cleanImageData } from '@/lib/processors/pipeline';
 import { serverConfig } from './config';
 import { HttpError } from './http';
+import type { UploadFrame } from './upload';
 import { nodeMiganSessionFactory } from './migan-node';
 
 const ACCEPTED_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
@@ -24,8 +25,48 @@ export interface CleanOutcome {
   miganError: string | null;
 }
 
-/** Cleans one uploaded image entirely in memory. Nothing is written to disk. */
-export async function cleanUploadedImage(file: File): Promise<CleanOutcome> {
+/**
+ * Places an uploaded corner in a frame the size of the full picture. The engine predicts the
+ * mark's spot from the picture's size, so the corner must sit where it sits in the original. The
+ * rest of the frame is the corner's average colour: flat, so no search can find a mark in it.
+ */
+function placeInFrame(corner: Uint8ClampedArray, cornerWidth: number, cornerHeight: number, frame: UploadFrame): Uint8ClampedArray {
+  if (frame.width < 1 || frame.height < 1 || frame.width * frame.height > MAX_INPUT_PIXELS) {
+    throw new HttpError(413, 'This image has too many pixels for server processing. Use "This device" instead.');
+  }
+  if (frame.left + cornerWidth > frame.width || frame.top + cornerHeight > frame.height) {
+    throw new HttpError(400, 'The uploaded corner does not fit inside the frame it names.');
+  }
+  const sums = [0, 0, 0];
+  for (let index = 0; index < corner.length; index += 4) {
+    for (let channel = 0; channel < 3; channel += 1) sums[channel] += corner[index + channel];
+  }
+  const count = Math.max(1, corner.length / 4);
+  const fill = (Math.round(sums[0] / count) | (Math.round(sums[1] / count) << 8) | (Math.round(sums[2] / count) << 16) | (255 << 24)) >>> 0;
+  const data = new Uint8ClampedArray(frame.width * frame.height * 4);
+  // Little-endian RGBA, the byte order of every platform Node runs on.
+  new Uint32Array(data.buffer).fill(fill);
+  for (let y = 0; y < cornerHeight; y += 1) {
+    data.set(corner.subarray(y * cornerWidth * 4, (y + 1) * cornerWidth * 4), ((frame.top + y) * frame.width + frame.left) * 4);
+  }
+  return data;
+}
+
+/** The corner cut back out of the cleaned frame. */
+function cutFromFrame(data: Uint8ClampedArray, frame: UploadFrame, cornerWidth: number, cornerHeight: number): Uint8ClampedArray {
+  const corner = new Uint8ClampedArray(cornerWidth * cornerHeight * 4);
+  for (let y = 0; y < cornerHeight; y += 1) {
+    const from = ((frame.top + y) * frame.width + frame.left) * 4;
+    corner.set(data.subarray(from, from + cornerWidth * 4), y * cornerWidth * 4);
+  }
+  return corner;
+}
+
+/**
+ * Cleans one uploaded image entirely in memory. Nothing is written to disk. With a `frame`, the
+ * upload is a corner of a larger picture: it is cleaned in place and only the corner comes back.
+ */
+export async function cleanUploadedImage(file: File, frame: UploadFrame | null = null): Promise<CleanOutcome> {
   if (!ACCEPTED_TYPES.has(file.type)) throw new HttpError(415, 'Server processing accepts PNG, JPG, and WEBP images.');
   if (file.size <= 0) throw new HttpError(400, 'The uploaded file is empty.');
   if (file.size > serverConfig.maxUploadBytes) {
@@ -59,9 +100,13 @@ export async function cleanUploadedImage(file: File): Promise<CleanOutcome> {
     throw new HttpError(422, 'This image could not be decoded.');
   }
   const { data, info } = decoded;
+  const pixelsIn = new Uint8ClampedArray(data.buffer, data.byteOffset, data.byteLength);
+  const input = frame
+    ? { width: frame.width, height: frame.height, data: placeInFrame(pixelsIn, info.width, info.height, frame) }
+    : { width: info.width, height: info.height, data: pixelsIn };
   let miganError: string | null = null;
   const result = await cleanImageData(
-    { width: info.width, height: info.height, data: new Uint8ClampedArray(data.buffer, data.byteOffset, data.byteLength) },
+    input,
     {
       miganSessionFactory: nodeMiganSessionFactory,
       onMiganError: (error) => {
@@ -81,7 +126,7 @@ export async function cleanUploadedImage(file: File): Promise<CleanOutcome> {
       miganError,
     };
   }
-  const pixels = result.imageData.data;
+  const pixels = frame ? cutFromFrame(result.imageData.data, frame, info.width, info.height) : result.imageData.data;
   const png = await sharp(Buffer.from(pixels.buffer, pixels.byteOffset, pixels.byteLength), {
     raw: { width: info.width, height: info.height, channels: 4 },
   }).png().toBuffer();

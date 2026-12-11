@@ -16,12 +16,15 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { cleanImageData } from '@/lib/processors/pipeline';
 import { OUTLINE_RESIDUAL_SCORE, outlineResidual } from '@/lib/processors/template-search';
 import { nodeMiganSessionFactory } from '@/server/migan-node';
+import { markCorner, type UploadCorner } from '@/lib/upload-corner';
 import { buildCases, decode, type Box, type Picture, type RemovalCase } from './cases';
 
 const API_URL = process.env.REMOVAL_API_URL?.trim() || '';
 const TARGET = API_URL ? 'api' : 'engine';
-/** The app's upload limit; larger pictures cannot reach the API untouched. */
+/** The app's upload limit; larger pictures are sent as their marked corner. */
 const API_UPLOAD_LIMIT = 4 * 1024 * 1024;
+/** The API's rate limit can hold a request for several minutes; that wait is not a removal failure. */
+const CASE_TIMEOUT_MS = API_URL ? 20 * 60_000 : 300_000;
 
 /**
  * Share of the mark's own signal allowed to remain. The signal is the difference the mark made
@@ -100,6 +103,16 @@ function collateral(output: Picture, input: Picture, box: Box | null): number {
   return count ? total / count : 0;
 }
 
+/** The picture with a cleaned corner pasted back where it was cut from. */
+function pasteCorner(picture: Picture, cleaned: Picture, corner: UploadCorner): Picture {
+  if (cleaned.width !== corner.width || cleaned.height !== corner.height) return cleaned;
+  const data = new Uint8ClampedArray(picture.data);
+  for (let y = 0; y < corner.height; y += 1) {
+    data.set(cleaned.data.subarray(y * corner.width * 4, (y + 1) * corner.width * 4), ((corner.top + y) * picture.width + corner.left) * 4);
+  }
+  return { width: picture.width, height: picture.height, data };
+}
+
 async function decodeLikeServer(bytes: Buffer): Promise<Picture> {
   const { data, info } = await sharp(bytes).rotate().ensureAlpha().raw().toBuffer({ resolveWithObject: true });
   return { width: info.width, height: info.height, data: new Uint8ClampedArray(data) };
@@ -111,9 +124,23 @@ async function clean(item: RemovalCase, input: Picture): Promise<{ output: Pictu
     const meta = result.meta as typeof result.meta & { repairMode?: string | null };
     return { output: result.imageData as Picture, applied: Boolean(meta.applied), repairMode: meta.repairMode ?? null };
   }
-  if (item.input.byteLength > API_UPLOAD_LIMIT) return { skipped: `over the ${API_UPLOAD_LIMIT / 1024 / 1024} MB upload limit` };
+  // Over the upload limit, send only the marked corner with the frame it sits in, as the app does,
+  // and paste the cleaned corner back into the untouched picture.
+  const corner = item.input.byteLength > API_UPLOAD_LIMIT ? markCorner(input.width, input.height) : null;
+  const upload = corner
+    ? await sharp(Buffer.from(input.data.buffer, input.data.byteOffset, input.data.byteLength), { raw: { width: input.width, height: input.height, channels: 4 } })
+      .extract(corner).png().toBuffer()
+    : item.input;
+  if (upload.byteLength > API_UPLOAD_LIMIT) return { skipped: `even the marked corner is over the ${API_UPLOAD_LIMIT / 1024 / 1024} MB upload limit` };
   const form = new FormData();
-  form.append('file', new Blob([new Uint8Array(item.input)], { type: item.inputType }), `${item.id}.${item.inputType === 'image/png' ? 'png' : 'jpg'}`);
+  const type = corner ? 'image/png' : item.inputType;
+  form.append('file', new Blob([new Uint8Array(upload)], { type }), `${item.id}.${type === 'image/png' ? 'png' : 'jpg'}`);
+  if (corner) {
+    form.append('frameWidth', String(input.width));
+    form.append('frameHeight', String(input.height));
+    form.append('cropLeft', String(corner.left));
+    form.append('cropTop', String(corner.top));
+  }
   for (let attempt = 0; ; attempt += 1) {
     const response = await fetch(API_URL, { method: 'POST', body: form });
     if (response.status === 429 && attempt < 5) {
@@ -127,7 +154,8 @@ async function clean(item: RemovalCase, input: Picture): Promise<{ output: Pictu
       const body = await response.json() as { applied?: boolean; repairMode?: string | null };
       return { output: input, applied: body.applied === true, repairMode: body.repairMode ?? null };
     }
-    return { output: await decode(Buffer.from(await response.arrayBuffer())), applied: true, repairMode: response.headers.get('x-gemclean-repair-mode') };
+    const cleaned = await decode(Buffer.from(await response.arrayBuffer()));
+    return { output: corner ? pasteCorner(input, cleaned, corner) : cleaned, applied: true, repairMode: response.headers.get('x-gemclean-repair-mode') };
   }
 }
 
@@ -223,6 +251,6 @@ describe(`Gemini mark removal (${TARGET})`, async () => {
       const outcome = await score(item);
       outcomes.push(outcome);
       expect(outcome.pass, outcome.reason).toBe(true);
-    }, 300_000);
+    }, CASE_TIMEOUT_MS);
   }
 });

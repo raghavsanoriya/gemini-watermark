@@ -2,7 +2,7 @@ import { cleanUploadedImage } from '@/server/clean';
 import { handle, HttpError } from '@/server/http';
 import { serverConfig } from '@/server/config';
 import { clientAddress, takeRateLimit } from '@/server/rate-limit';
-import { readUploadedFile } from '@/server/upload';
+import { readUpload } from '@/server/upload';
 
 // Decoding, cleaning and a cold MI-GAN load can take several seconds.
 export const maxDuration = 60;
@@ -18,8 +18,9 @@ export const POST = handle(async (request: Request) => {
       'Retry-After': String(wait),
     });
   }
-  const file = await readUploadedFile(request, serverConfig.maxUploadBytes);
-  const outcome = await cleanUploadedImage(file);
+  // A picture over the upload limit arrives as just its marked corner, with the frame it sits in.
+  const { file, frame } = await readUpload(request, serverConfig.maxUploadBytes);
+  const outcome = await cleanUploadedImage(file, frame);
   if (!outcome.png) {
     return Response.json({ applied: false, repairMode: outcome.repairMode, message: outcome.message });
   }

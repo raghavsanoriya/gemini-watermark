@@ -17,6 +17,7 @@ import * as Sharing from 'expo-sharing';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { BlendMode, ImageFormat, Skia } from '@shopify/react-native-skia';
 import appIcon from './assets/icon.png';
 import cabinetGroteskBold from './assets/fonts/CabinetGrotesk-Bold.ttf';
 import ranadeMedium from './assets/fonts/Ranade-Medium.ttf';
@@ -24,7 +25,8 @@ import ranadeRegular from './assets/fonts/Ranade-Regular.ttf';
 import { createZipImageReader, ZipReadError } from './lib/zipImages';
 import type { ZipSkips } from './lib/zipImages';
 
-const CLEAN_API = 'https://gemini-watermark-gamma.vercel.app/api/clean/';
+/** EXPO_PUBLIC_CLEAN_API points a development run at a local server; builds use the hosted one. */
+const CLEAN_API = process.env.EXPO_PUBLIC_CLEAN_API || 'https://gemini-watermark-gamma.vercel.app/api/clean/';
 const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
 const MAX_OUTPUT_BYTES = 48 * 1024 * 1024;
 /** The server decodes at most 24 MP; Gemini's largest outputs are about 17 MP. */
@@ -32,6 +34,14 @@ const MAX_UPLOAD_PIXELS = 24_000_000;
 /** Measured on 2K and 4K Gemini sizes: q95 to q82 JPEG keeps the exact removal working at full size. */
 const FULL_SIZE_JPEG_QUALITIES = [0.97, 0.94, 0.9, 0.85, 0.8];
 const FALLBACK_WIDTHS = [3072, 2400];
+/**
+ * A picture over the upload limit is sent as its bottom-right corner only, where Gemini puts its
+ * mark: at least 768 px, or a quarter of the side for bigger pictures. Same rule as the server's
+ * src/lib/upload-corner.ts; keep the two in step.
+ */
+const UPLOAD_CORNER_MIN = 768;
+/** Formats whose pixels match their stored layout (no camera rotation flag), so a corner pastes back exactly. */
+const CORNER_TYPES = ['image/png', 'image/webp'];
 /** Covers the upload, the server's work and the download of the cleaned image. */
 const CLEAN_TIMEOUT_MS = 65_000;
 /** Pictures in one batch, from the gallery or a ZIP. */
@@ -114,6 +124,49 @@ type LocalImage = {
   width?: number;
   height?: number;
 };
+
+/** Where an uploaded corner sits in the full picture. */
+type UploadCorner = { left: number; top: number; width: number; height: number; frameWidth: number; frameHeight: number };
+
+function markCorner(width: number, height: number): UploadCorner {
+  const cornerWidth = Math.min(width, Math.max(UPLOAD_CORNER_MIN, Math.ceil(width / 4)));
+  const cornerHeight = Math.min(height, Math.max(UPLOAD_CORNER_MIN, Math.ceil(height / 4)));
+  return { left: width - cornerWidth, top: height - cornerHeight, width: cornerWidth, height: cornerHeight, frameWidth: width, frameHeight: height };
+}
+
+/**
+ * Pastes the cleaned corner back into the untouched original on a CPU canvas (a GPU one would hit
+ * texture limits on 4K pictures) and returns the full picture as PNG. Returns null if either image
+ * cannot be read or does not have the size the corner was cut for.
+ */
+async function pasteCorner(originalUri: string, cornerBytes: Uint8Array, corner: UploadCorner): Promise<Uint8Array | null> {
+  const original = Skia.Image.MakeImageFromEncoded(Skia.Data.fromBytes(await new File(originalUri).bytes()));
+  const cleaned = Skia.Image.MakeImageFromEncoded(Skia.Data.fromBytes(cornerBytes));
+  const surface = original && cleaned ? Skia.Surface.Make(corner.frameWidth, corner.frameHeight) : null;
+  try {
+    if (!original || !cleaned || !surface) return null;
+    if (original.width() !== corner.frameWidth || original.height() !== corner.frameHeight
+      || cleaned.width() !== corner.width || cleaned.height() !== corner.height) return null;
+    const canvas = surface.getCanvas();
+    const replace = Skia.Paint();
+    // Src, not the default blend: a transparent original must get the corner's pixels, not both layered.
+    replace.setBlendMode(BlendMode.Src);
+    canvas.drawImage(original, 0, 0, replace);
+    canvas.drawImage(cleaned, corner.left, corner.top, replace);
+    surface.flush();
+    const snapshot = surface.makeImageSnapshot();
+    try {
+      const bytes = snapshot.encodeToBytes(ImageFormat.PNG, 100);
+      return bytes.byteLength > 0 ? bytes : null;
+    } finally {
+      snapshot.dispose();
+    }
+  } finally {
+    surface?.dispose();
+    cleaned?.dispose();
+    original?.dispose();
+  }
+}
 
 /** `nothing`: a first scan that went through and found no mark it could remove. */
 type Stage = 'empty' | 'ready' | 'cleaning' | 'complete' | 'nothing' | 'error';
@@ -501,10 +554,55 @@ function rowFailure(error: unknown, timedOut: boolean): string {
 }
 
 /**
+ * For a PNG or WebP over the upload limit, cuts out the bottom-right corner that holds Gemini's
+ * mark as a lossless PNG. Only that corner is sent; the cleaned corner is pasted back into the
+ * untouched original, so a large picture keeps its full size and every pixel outside the mark.
+ * Returns null when this does not apply or the corner is still too big, and the whole-picture
+ * preparation below is used instead.
+ */
+async function prepareCorner(image: LocalImage, isCancelled: () => boolean, onPreparing: () => void): Promise<{ image: LocalImage; corner: UploadCorner } | null> {
+  const width = image.width ?? 0;
+  const height = image.height ?? 0;
+  if (!CORNER_TYPES.includes(image.mimeType) || !width || !height || image.size <= MAX_UPLOAD_BYTES || width * height > MAX_UPLOAD_PIXELS) return null;
+  onPreparing();
+  const corner = markCorner(width, height);
+  const context = ImageManipulator.manipulate(image.uri);
+  let cropped: ImageRef | null = null;
+  try {
+    context.crop({ originX: corner.left, originY: corner.top, width: corner.width, height: corner.height });
+    cropped = await context.renderAsync();
+    if (isCancelled()) throw new Cancelled();
+    // A picture whose real size differs from what the picker reported cannot be pasted back exactly.
+    if (cropped.width !== corner.width || cropped.height !== corner.height) return null;
+    const saved = await cropped.saveAsync({ format: SaveFormat.PNG, compress: 1 });
+    if (isCancelled()) {
+      deleteQuietly(saved.uri);
+      throw new Cancelled();
+    }
+    let size = 0;
+    try {
+      size = new File(saved.uri).size ?? 0;
+    } catch {
+      size = 0;
+    }
+    if (size <= 0 || size > MAX_UPLOAD_BYTES) {
+      deleteQuietly(saved.uri);
+      return null;
+    }
+    const baseName = image.name.replace(/\.[^.]+$/, '');
+    return { image: { uri: saved.uri, name: `${baseName}-corner.png`, mimeType: 'image/png', size, width: corner.width, height: corner.height }, corner };
+  } finally {
+    releaseQuietly(cropped);
+    releaseQuietly(context);
+  }
+}
+
+/**
  * Fits the picture under the server's upload limit while keeping it as close to the original as
- * possible. The exact removal works best on untouched pixels at the original size: a lossless copy
- * is tried first, then JPEG from near-lossless quality downwards, and only then a smaller copy,
- * since resizing moves the mark off the sizes Gemini uses.
+ * possible, for pictures the corner upload does not cover (large JPEGs, unknown sizes, a corner
+ * still over the limit). The exact removal works best on untouched pixels at the original size: a
+ * lossless copy is tried first, then JPEG from near-lossless quality downwards, and only then a
+ * smaller copy, since resizing moves the mark off the sizes Gemini uses.
  *
  * Every native image and context is released before this returns, and a cancelled run stops after
  * the step it is on, removing anything it wrote.
@@ -608,10 +706,17 @@ async function prepareUpload(image: LocalImage, isCancelled: () => boolean, onPr
  */
 async function cleanImage(input: LocalImage, run: Run, current: () => boolean, onPreparing: () => void): Promise<CleanOutcome | null> {
   let upload: LocalImage | null = null;
+  let corner: UploadCorner | null = null;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     try {
-      upload = await prepareUpload(input, () => !current(), onPreparing);
+      const cornerPlan = await prepareCorner(input, () => !current(), onPreparing);
+      if (cornerPlan) {
+        upload = cornerPlan.image;
+        corner = cornerPlan.corner;
+      } else {
+        upload = await prepareUpload(input, () => !current(), onPreparing);
+      }
     } catch (error) {
       if (error instanceof Cancelled || error instanceof PlainError) throw error;
       throw new PlainError('This image could not be prepared for upload. Choose another image.', false);
@@ -621,6 +726,12 @@ async function cleanImage(input: LocalImage, run: Run, current: () => boolean, o
 
     const form = new FormData();
     form.append('file', new File(upload.uri), upload.name);
+    if (corner) {
+      form.append('frameWidth', String(corner.frameWidth));
+      form.append('frameHeight', String(corner.frameHeight));
+      form.append('cropLeft', String(corner.left));
+      form.append('cropTop', String(corner.top));
+    }
     // The limit covers the request and the download of the body; it is cleared in the finally below.
     timeout = setTimeout(() => {
       run.reason = 'timeout';
@@ -670,9 +781,23 @@ async function cleanImage(input: LocalImage, run: Run, current: () => boolean, o
     if (!current()) return null;
     if (bytes.byteLength === 0) throw new PlainError('The image could not be cleaned. Try again in a moment.');
     if (bytes.byteLength > MAX_OUTPUT_BYTES) throw new PlainError(tooLarge, false);
+    // A corner upload comes back as the cleaned corner; it goes back into the untouched original here.
+    let full = bytes;
+    if (corner) {
+      let pasted: Uint8Array | null = null;
+      try {
+        pasted = await pasteCorner(input.uri, bytes, corner);
+      } catch {
+        pasted = null;
+      }
+      if (!current()) return null;
+      if (!pasted) throw new PlainError('The cleaned corner could not be put back into the picture. Try again.', false);
+      if (pasted.byteLength > MAX_OUTPUT_BYTES) throw new PlainError(tooLarge, false);
+      full = pasted;
+    }
     const output = new File(Paths.cache, `gemclean-${Date.now()}-${Math.floor(Math.random() * 1e6)}.png`);
     output.create({ overwrite: true, intermediates: true });
-    await output.write(bytes);
+    await output.write(full);
     if (!current()) {
       deleteQuietly(output.uri);
       return null;
@@ -685,9 +810,9 @@ async function cleanImage(input: LocalImage, run: Run, current: () => boolean, o
         uri: output.uri,
         name: cleanedName(input.name),
         mimeType: 'image/png',
-        size: output.size ?? bytes.byteLength,
-        width: upload.width,
-        height: upload.height,
+        size: output.size ?? full.byteLength,
+        width: corner ? corner.frameWidth : upload.width,
+        height: corner ? corner.frameHeight : upload.height,
       },
       markCount: Number.isInteger(header) && header > 0 ? header : null,
     };
