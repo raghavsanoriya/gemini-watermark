@@ -334,3 +334,13 @@
   .result-actions .process-btn { flex:1 1 100%; justify-content:center; }
 }
 @media (min-width:701px) { .file-actions .file-meta { flex:1 1 160px; min-width:0; } }
+
+/* Privacy policy: a plain reading page. */
+.policy { padding-block: var(--space-2xl) var(--section-gap-s); }
+.policy-body { max-width: 68ch; }
+.policy-body h1 { font-family: var(--font-display); font-size: var(--text-section); line-height: 1.05; margin: var(--space-l) 0 var(--space-2xs); }
+.policy-body h2 { font-family: var(--font-display); font-size: 1.35rem; margin: var(--space-xl) 0 var(--space-xs); }
+.policy-body p, .policy-body li { line-height: 1.6; }
+.policy-body ul { padding-left: 1.2em; display: grid; gap: var(--space-2xs); }
+.policy-body a { text-decoration: underline; }
+.policy-updated { color: var(--muted); }

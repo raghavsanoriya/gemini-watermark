@@ -1,3 +1,4 @@
+import Link from 'next/link';
 import { ArrowRight, Check, LockKeyhole, Menu, ShieldCheck, Sparkles } from 'lucide-react';
 import { BeforeAfter } from '@/components/BeforeAfter';
 import { WorkspaceHub } from '@/components/WorkspaceHub';
@@ -173,7 +174,7 @@ export default function Home() {
           <p className="footer-statement">Made for respectful, authorized media editing.</p>
           <div className="footer-row">
             <a className="brand" href="#top"><span className="brand-mark"><Sparkles size={16} aria-hidden="true" /></span>GemClean</a>
-            <nav className="footer-links" aria-label="Footer"><a href="#how">How it works</a><a href="#privacy">Privacy</a><a href="#faq">Questions</a></nav>
+            <nav className="footer-links" aria-label="Footer"><a href="#how">How it works</a><a href="#privacy">Privacy</a><a href="#faq">Questions</a><Link href="/privacy/">Privacy policy</Link></nav>
             <span>© 2026 GemClean</span>
           </div>
           <p className="credit">Photograph: <a href="https://commons.wikimedia.org/wiki/File:Brettsperrholzkonstruktion.jpg">RoterRolf</a> (CC0, Wikimedia Commons), with a Gemini mark added for the demo.</p>

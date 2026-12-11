@@ -33,28 +33,27 @@ The test marks are stamped with the engine's own alpha maps. Real Gemini downloa
 ## Phase 2: Make the current app reliable end to end
 
 1. Build the APK from `main` and install it on the emulator. Clean the Phase 1 images as single files, as a batch, and from a ZIP, and save to the gallery and to a folder. Check every output.
-2. Remove the quality loss on large pictures: send big PNGs at full size (raise the server limit, or split the picture so only the mark area is sent and the rest is kept on the phone) instead of re-encoding or shrinking the whole picture.
-   **Done in code (2026-12-12), not yet in a release build:** a PNG or WebP over 4 MB is sent as its bottom-right corner only (at least 768 px, `src/lib/upload-corner.ts`), with the full size and the corner's offset. The server cleans it in a full-size frame, so the mark is predicted at its real spot, and returns the corner; the app pastes it back with Skia. Checked in Expo Go against a local server: a 4.2 MB 2752×1536 PNG came back at full size with the mark gone and every pixel outside it unchanged. Large JPEGs still use the old path (re-encode, then shrink). The app needs a new APK (Skia is native) after the server change is deployed.
-3. Make every failure clear (offline, timeout, rate-limited, no mark found, unsafe to repair), so the person always knows whether their picture was cleaned.
+2. Remove the quality loss on large pictures. **Done:** a picture over 4 MB is sent as its bottom-right corner only (at least 768 px, `src/lib/upload-corner.ts`) with the full size and the corner's offset. The server cleans it in a full-size frame, so the mark is predicted at its real spot, and returns the corner; the app pastes it back with Skia. PNG and WebP are pasted into the file itself; JPEG and HEIC are first drawn upright into a lossless copy, so a camera rotation flag cannot misplace the corner. If the corner holds no mark, the whole picture is scanned as before (re-encoded or shrunk to fit), so a mark elsewhere is still found. Known limit: a large collage with a mark in the corner *and* elsewhere gets only the corner mark removed. Pictures over 24 MP are still shrunk.
+3. Make every failure clear. **Done (already in the app):** offline, timeout, rate-limited (with a countdown), no mark found, and "likely mark left: removing it would damage the picture" each have their own message, on single pictures and batch rows.
 
-*Done when:* all Phase 1 images clean correctly through the installed APK, at their original size and format.
+Output format: results are always saved as lossless PNG at full size, also for JPEG input, so cleaning never adds compression loss. (The original wording asked for the original format; a re-encoded JPEG would lose quality.)
+
+*Done when:* all Phase 1 images clean correctly through the installed APK, at their original size.
 
 ## Phase 3: Clean on the phone (no server needed)
 
-1. Run the same engine on the phone: mark detection plus MI-GAN fill, using ONNX Runtime for React Native. This needs a development build, not Expo Go.
-2. Keep the server as a fallback for phones that are too slow or low on memory.
-3. Benchmark speed and memory on a low-end Android phone.
+**Measured, not built (2026-12-12).** The engine is plain JavaScript and would run in Hermes, but a phone runs JavaScript without a JIT. Timed on this PC with JIT turned off (`node --jitless`), cleaning a 2752×1536 picture took **195 s instead of 9 s**. Hermes is somewhat faster than that, and phones are several times slower than a PC, so on-device cleaning would take minutes per picture, before the MI-GAN fill. The server stays the cleaner.
 
-*Done when:* the Phase 1 set passes offline on the phone, and pictures never leave the device.
+What would make it possible: the engine's hot loops (alpha solve, template search, gradient scores) ported to native code (C++ or Rust through a native module), with ONNX Runtime for MI-GAN. That is its own project; the Phase 1 check would prove it.
 
 ## Phase 4: Speed and everyday polish
 
-1. Speed up the full-image search (about 20 to 30 s today when the corner search misses), for example by checking the usual corners at all scales first.
-2. Polish batch, ZIP and save to folder: progress, retry and cancel, and running in the background with the screen off.
-3. Accessibility, dark mode, and small screens.
+1. **Done:** faster cleaning. A clear 48 or 96 px mark where Gemini puts it is removed straight from the corner search, skipping the engine's catalog pass, which took 15 s on a textured 1K photo; the follow-up pass that looks for more marks (collages) skips the slow adaptive search. A 1024×1024 photo went from 19 s to 3.8 s, 2752×1536 from 8.9 s to about 5.6 s; the whole removal check from 493 s to 358 s, with the same 38/38 and 20/20 results.
+2. Batch, ZIP and folder: progress, retry and cancel were already in place. **Done:** the screen now stays on while a picture or batch is cleaning (Android pauses an app whose screen sleeps). Cleaning with the screen off would need a foreground service, which a server round trip of seconds per picture does not justify.
+3. Accessibility: every control already has its role, label, state and a focus ring. Small screens: the layout wraps (fixed for the batch bar earlier). **Not done:** a dark theme; the app is light-only by design for now.
 
 ## Phase 5: Release
 
-1. Version numbers, signed release builds, and crash and error reporting without uploading any images.
-2. Google Play internal testing, then a production listing with an honest description of what the app does.
-3. Rerun the Phase 1 check on every release candidate.
+1. **Done:** versioning and signing are handled by EAS (`production` profile: signed AAB, version code raised on every build). Crash reporting: none, by choice; see `docs/android-release.md`.
+2. **Ready for the owner:** the store listing, data safety answers and content rating are written in `docs/android-release.md`; the privacy policy is live on the website at `/privacy/` and linked from the app. Creating the Play Console account, uploading the AAB and running the required closed test need the owner's account.
+3. **Done:** `npm run release:check` runs lint, typecheck, unit tests and the removal check; the API run and device test are listed in the release guide.

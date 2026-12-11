@@ -17,7 +17,8 @@
     "test": "vitest run",
     "test:browser": "python scripts/browser_smoke.py",
     "audit:lighthouse": "lighthouse http://localhost:4173/ --quiet --chrome-flags=\"--headless=new\" --output=html --output=json --output-path=./reports/lighthouse/home",
-    "test:removal": "vitest run --config vitest.removal.config.ts"
+    "test:removal": "vitest run --config vitest.removal.config.ts",
+    "release:check": "npm run lint && npm run typecheck && npm test && npm run test:removal"
   },
   "dependencies": {
     "@pilio/gemini-watermark-remover": "1.0.41",
