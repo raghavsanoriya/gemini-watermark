@@ -7,7 +7,7 @@
     "orientation": "portrait",
     "scheme": "gemclean",
     "icon": "./assets/icon.png",
-    "userInterfaceStyle": "light",
+    "userInterfaceStyle": "automatic",
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.raghavsanoriya.gemclean"
@@ -28,7 +28,11 @@
           "image": "./assets/splash-icon.png",
           "imageWidth": 220,
           "resizeMode": "contain",
-          "backgroundColor": "#f2f5f3"
+          "backgroundColor": "#f2f5f3",
+          "dark": {
+            "image": "./assets/splash-icon.png",
+            "backgroundColor": "#0e1210"
+          }
         }
       ],
       [

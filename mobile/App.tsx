@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentRef, RefObject } from 'react';
 import type { ReactNode } from 'react';
-import { ActivityIndicator, Alert, Image, Linking, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { ActivityIndicator, Alert, Image, Linking, Pressable, ScrollView, StyleSheet, Text, useColorScheme, useWindowDimensions, View } from 'react-native';
 import type { StyleProp, ViewStyle } from 'react-native';
 import { fetch } from 'expo/fetch';
 import Feather from '@expo/vector-icons/Feather';
@@ -109,6 +109,36 @@ const tokens = {
   measure: { lead: 340 },
   elevation: { card: 2, dock: 10 },
 } as const;
+
+/** Every colour the app uses, by role; the light and dark themes fill the same roles. */
+type Palette = { [K in keyof typeof tokens.color]: string };
+
+/**
+ * The dark theme: a near-black green-grey ground, raised surfaces a step lighter, the same soft
+ * green as a deep card with light green ink, and the black pill actions turned into light pills
+ * with dark text. Text and icons keep at least 4.5:1 contrast on the grounds they sit on.
+ */
+const DARK_COLOR: Palette = {
+  ground: '#0e1210',
+  surface: '#171c19',
+  sunk: '#1f2522',
+  green: '#1e3a29',
+  greenInk: '#cfe9d6',
+  ink: '#eef2ef',
+  muted: '#a3ada6',
+  rule: '#2b332e',
+  glass: '#171c19b3',
+  glassEdge: '#ffffff1f',
+  onInk: '#0e1210',
+  inkPressed: '#cdd4cf',
+  success: '#7fd4a0',
+  successWash: '#1b3626',
+  error: '#f2b8b5',
+  errorWash: '#3d1d1b',
+  focus: '#7fd4a0',
+  shadow: '#000000',
+  none: 'transparent',
+};
 
 const FONTS = {
   ...Feather.font,
@@ -332,7 +362,7 @@ function Dock({ children, blurTarget }: { children: ReactNode; blurTarget: RefOb
         <View style={styles.dock}>
           <BlurView
             style={StyleSheet.absoluteFill}
-            tint="light"
+            tint={isDark ? 'dark' : 'light'}
             intensity={40}
             blurMethod="dimezisBlurViewSdk31Plus"
             blurTarget={blurTarget}
@@ -1582,7 +1612,7 @@ function AppContent() {
 
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>
-      <StatusBar style="dark" />
+      <StatusBar style={isDark ? 'light' : 'dark'} />
       {/* The header stays put while the screen scrolls under it; a hairline divides the two. */}
       <View style={styles.header}>
         {home ? (
@@ -1772,17 +1802,20 @@ function AppContent() {
   );
 }
 
-const ROW_ICON: Record<BatchStatus, { name: IconName; ink: string; wash: string; label: string }> = {
-  queued: { name: 'clock', ink: tokens.color.muted, wash: tokens.color.sunk, label: 'Waiting' },
-  cleaning: { name: 'loader', ink: tokens.color.ink, wash: tokens.color.green, label: 'Cleaning' },
-  cleaned: { name: 'check', ink: tokens.color.success, wash: tokens.color.successWash, label: 'Cleaned' },
-  nothing: { name: 'minus', ink: tokens.color.muted, wash: tokens.color.sunk, label: 'Unchanged' },
-  failed: { name: 'alert-circle', ink: tokens.color.error, wash: tokens.color.errorWash, label: 'Failed' },
-};
+/** How a batch row shows its status, in the current theme's colours. */
+function rowIcon(status: BatchStatus): { name: IconName; ink: string; wash: string; label: string } {
+  switch (status) {
+    case 'queued': return { name: 'clock', ink: color.muted, wash: color.sunk, label: 'Waiting' };
+    case 'cleaning': return { name: 'loader', ink: color.ink, wash: color.green, label: 'Cleaning' };
+    case 'cleaned': return { name: 'check', ink: color.success, wash: color.successWash, label: 'Cleaned' };
+    case 'nothing': return { name: 'minus', ink: color.muted, wash: color.sunk, label: 'Unchanged' };
+    default: return { name: 'alert-circle', ink: color.error, wash: color.errorWash, label: 'Failed' };
+  }
+}
 
 /** One picture in a batch: its thumbnail, its name and what happened to it. */
 function BatchRow({ item }: { item: BatchItem }) {
-  const icon = ROW_ICON[item.status];
+  const icon = rowIcon(item.status);
   const shown = item.result ?? item.source;
   return (
     <View style={styles.row} accessible accessibilityLabel={`${item.source.name}. ${icon.label}. ${item.note}${item.saved ? '. In gallery' : ''}`}>
@@ -1815,6 +1848,8 @@ function describeSkips(skips: ZipSkips): string {
 export default function App() {
   const [fontsLoaded, fontError] = useFonts(FONTS);
   const ready = fontsLoaded || fontError !== null;
+  // Follows the phone's light or dark setting, live: every screen below redraws in the new theme.
+  applyTheme(useColorScheme());
 
   useEffect(() => {
     if (ready) void SplashScreen.hideAsync();
@@ -1824,8 +1859,17 @@ export default function App() {
   return <SafeAreaProvider><AppContent /></SafeAreaProvider>;
 }
 
-const { color, font, size, lineHeight, tracking, space, radius, border, opacity, control, frame, icon, measure, elevation } = tokens;
+const { font, size, lineHeight, tracking, space, radius, border, opacity, control, frame, icon, measure, elevation } = tokens;
 
+/**
+ * The current theme. Components read `color` and `styles` while they render, and the root
+ * switches both before rendering when the phone's light or dark setting changes, so every
+ * screen redraws in the new theme without losing what it is doing.
+ */
+let color: Palette = tokens.color;
+let isDark = false;
+
+function makeStyles(color: Palette) {
 const softShadow = {
   shadowColor: color.shadow,
   shadowOpacity: 0.06,
@@ -1834,7 +1878,7 @@ const softShadow = {
   elevation: elevation.card,
 } as const;
 
-const styles = StyleSheet.create({
+return StyleSheet.create({
   safe: { flex: 1, backgroundColor: color.ground },
   blurTarget: { flex: 1, backgroundColor: color.ground },
   scroll: { paddingHorizontal: space.gutter, paddingTop: space.lg, paddingBottom: space.xxl + space.sm, gap: space.xl },
@@ -1952,3 +1996,14 @@ const styles = StyleSheet.create({
   privacyText: { flex: 1, color: color.muted, fontFamily: font.body, fontSize: size.note, lineHeight: lineHeight.small },
   privacyLink: { color: color.ink, textDecorationLine: 'underline' },
 });
+}
+
+const THEMES = { light: makeStyles(tokens.color), dark: makeStyles(DARK_COLOR) };
+let styles = THEMES.light;
+
+function applyTheme(scheme: string | null | undefined) {
+  isDark = scheme === 'dark';
+  color = isDark ? DARK_COLOR : tokens.color;
+  styles = isDark ? THEMES.dark : THEMES.light;
+}
+
