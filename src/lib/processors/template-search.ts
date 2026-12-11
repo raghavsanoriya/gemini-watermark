@@ -363,7 +363,28 @@ export async function hasMarkEvidence(image: PixelImageData, position: Position)
   if (position.width !== position.height || position.x < 0 || position.y < 0
     || position.x + position.width > image.width || position.y + position.height > image.height) return true;
   const alpha = await (await getEngine()).getAlphaMap(position.width);
-  return edgeScore(image, alpha, position) >= 0.2 && Math.abs(shapeScore(image, alpha, position)) >= 0.3;
+  const shape = shapeScore(image, alpha, position);
+  if (edgeScore(image, alpha, position) >= 0.2 && Math.abs(shape) >= 0.3) return true;
+  return faintMarkEvidence(image, alpha, position, shape);
+}
+
+/** Signed edge agreement a faint mark reaches; clean pictures stay under ~0.04 at Gemini's spots. */
+const FAINT_MARK_GRADIENT = 0.12;
+/** After an exact removal, a real mark's edges are gone (|residual| under this). */
+const FAINT_MARK_CLEARED = 0.1;
+
+/**
+ * A white mark on a near-white background, crossed by text or ruled lines, is faint: the busy
+ * edges around it pull its outline score under the usual bar. It still brightens the picture
+ * along every sparkle edge (positive signed gradient agreement), and an exact removal at full
+ * opacity cancels those edges. A phantom match on a clean picture does neither: its signed
+ * agreement is near zero, and the removal paints a dark sparkle in.
+ */
+function faintMarkEvidence(image: PixelImageData, alpha: Float32Array, position: Position, shape: number): boolean {
+  if (shape < 0.25 || signedGradientResidual(image, alpha, position) < FAINT_MARK_GRADIENT) return false;
+  const window = windowAround(image, position);
+  const removed = removeRepeatedWatermarkLayers(window.image, alpha, window.position, { alphaGain: 1, maxPasses: 1 }) as { imageData: PixelImageData; passCount: number };
+  return removed.passCount > 0 && Math.abs(signedGradientResidual(removed.imageData, alpha, window.position)) <= FAINT_MARK_CLEARED;
 }
 
 /** Shape correlation of the original with the calibrated sparkle at `position` (how well it explains the pixels). */
@@ -447,4 +468,135 @@ export async function removeMarkAt(image: PixelImageData, match: TemplateMatch |
     imageData: { width: image.width, height: image.height, data: new Uint8ClampedArray(best.imageData.data) },
     meta: meta as unknown as WatermarkMeta,
   };
+}
+
+/**
+ * How the picture's luminance gradient lines up with the sparkle's alpha gradient. A leftover
+ * mark is brighter along the sparkle, so it agrees (positive); an over-correction leaves a dark
+ * sparkle and disagrees (negative). Gradients ignore the background's own brightness under the
+ * mark, which fools a filled-shape score when the photo happens to be lighter there.
+ * `correlation` is scale-free; `levels` is the leftover's strength in luminance levels at full
+ * opacity, so a near-flat corner with a tiny leftover is not mistaken for a visible one.
+ */
+function gradientAgreement(image: PixelImageData, alpha: Float32Array, position: Position): { correlation: number; levels: number } {
+  const size = position.width;
+  const plane = luminancePlane(image, position.x, position.y, size, size);
+  let dot = 0;
+  let alphaNorm = 0;
+  let planeNorm = 0;
+  for (let y = 1; y < size - 1; y += 1) {
+    for (let x = 1; x < size - 1; x += 1) {
+      const i = y * size + x;
+      const ax = alpha[i + 1] - alpha[i - 1];
+      const ay = alpha[i + size] - alpha[i - size];
+      const px = plane[i + 1] - plane[i - 1];
+      const py = plane[i + size] - plane[i - size];
+      dot += ax * px + ay * py;
+      alphaNorm += ax * ax + ay * ay;
+      planeNorm += px * px + py * py;
+    }
+  }
+  if (alphaNorm <= 0) return { correlation: 0, levels: 0 };
+  return { correlation: planeNorm > 1e-6 ? dot / Math.sqrt(alphaNorm * planeNorm) : 0, levels: dot / alphaNorm };
+}
+
+/** Signed edge agreement with the sparkle: positive for a leftover mark, negative for a dark ghost. */
+export function signedGradientResidual(image: PixelImageData, alpha: Float32Array, position: Position): number {
+  return gradientAgreement(image, alpha, position).correlation;
+}
+
+/** A leftover (light sparkle) or ghost (dark sparkle) this strong, in luminance levels at full opacity, is visible. */
+const GAIN_RESIDUAL_LEVELS = 6;
+/**
+ * The looser bound a full-opacity solve must meet to replace the engine's lower or higher gain.
+ * JPEG softens the sparkle's edges, which biases the edge measure by a few levels at the right gain.
+ */
+const FULL_OPACITY_LEVELS = 12;
+/** The re-solved result must line up with the sparkle at most this much. */
+const GAIN_RESIDUAL_LIMIT = 0.1;
+/** A re-solve may not sharpen the sparkle's outline by more than this. */
+const GAIN_OUTLINE_SLACK = 0.05;
+
+interface SolveWindow { image: PixelImageData; position: Position; left: number; top: number }
+
+/** A copy of the mark plus one mark width around it, so repeated solves never clone the whole picture. */
+function windowAround(image: PixelImageData, position: Position): SolveWindow {
+  const pad = position.width;
+  const left = Math.max(0, position.x - pad);
+  const top = Math.max(0, position.y - pad);
+  const width = Math.min(image.width, position.x + position.width + pad) - left;
+  const height = Math.min(image.height, position.y + position.height + pad) - top;
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y += 1) {
+    const from = ((top + y) * image.width + left) * 4;
+    data.set(image.data.subarray(from, from + width * 4), y * width * 4);
+  }
+  return { image: { width, height, data }, position: { ...position, x: position.x - left, y: position.y - top }, left, top };
+}
+
+/** The full picture with the solved window pasted back in. */
+function pasteWindow(image: PixelImageData, window: SolveWindow, solved: PixelImageData): PixelImageData {
+  const data = new Uint8ClampedArray(image.data);
+  for (let y = 0; y < solved.height; y += 1) {
+    data.set(solved.data.subarray(y * solved.width * 4, (y + 1) * solved.width * 4), ((window.top + y) * image.width + window.left) * 4);
+  }
+  return { width: image.width, height: image.height, data };
+}
+
+/**
+ * Re-checks the opacity the catalog removed the mark with. Gemini stamps its sparkle at full
+ * opacity, but the engine sometimes solves at another gain: above 1 when the photo under the mark
+ * is lighter than its surroundings, which leaves a dark ghost of the sparkle, or below 1 when text
+ * crosses the mark, which leaves part of it. The removal is redone at full opacity when that shows
+ * no light or dark sparkle; otherwise, if the engine's result shows a clear one, at the gain that
+ * clears it. Neither may sharpen the sparkle's outline.
+ */
+export async function refineRemovalGain(original: PixelImageData, removed: ImageDataRemovalResult): Promise<ImageDataRemovalResult> {
+  const meta = removed.meta as WatermarkMeta & { alphaGain?: number; config?: { alphaVariant?: string } | null };
+  const position = meta.position as Position | null;
+  if (!meta.applied || !position || position.width !== position.height || position.width < MIN_SIZE) return removed;
+  if (position.x < 1 || position.y < 1 || position.x + position.width >= original.width || position.y + position.height >= original.height) return removed;
+  const variant = meta.config?.alphaVariant;
+  if (variant && variant !== '20260520') return removed;
+  const engine = await getEngine();
+  const alpha = await engine.getAlphaMap((variant ? `${position.width}-${variant}` : position.width) as number);
+  if (!alpha || alpha.length !== position.width * position.width) return removed;
+
+  const window = windowAround(original, position);
+  // The solver hands the picture back unchanged when a gain would clip or flatten it.
+  const solve = (gain: number) => {
+    const pass = removeRepeatedWatermarkLayers(window.image, alpha, window.position, { alphaGain: gain, maxPasses: 1 }) as { imageData: PixelImageData; passCount: number };
+    return pass.passCount ? pass.imageData : null;
+  };
+  const engineOutline = edgeScore(removed.imageData as PixelImageData, alpha, position);
+  // On a flat or near-black corner a solve's leftover is a few levels of noise, and the scale-free
+  // correlation of that noise means nothing; there the strength in levels alone decides.
+  const clean = (image: PixelImageData, levels: number, needAlignment: boolean) => {
+    const agreement = gradientAgreement(image, alpha, window.position);
+    return (!needAlignment || Math.abs(agreement.correlation) <= GAIN_RESIDUAL_LIMIT)
+      && Math.abs(agreement.levels) <= levels
+      && edgeScore(image, alpha, window.position) <= engineOutline + GAIN_OUTLINE_SLACK;
+  };
+  const redo = (gain: number, solved: PixelImageData): ImageDataRemovalResult => ({
+    imageData: pasteWindow(original, window, solved),
+    meta: { ...meta, alphaGain: gain, source: `${meta.source ?? 'catalog'}+gain-refined` } as unknown as WatermarkMeta,
+  });
+
+  if (Math.abs((meta.alphaGain ?? 1) - 1) > 0.01) {
+    const full = solve(1);
+    if (full && clean(full, FULL_OPACITY_LEVELS, false)) return redo(1, full);
+  }
+
+  const current = gradientAgreement(removed.imageData as PixelImageData, alpha, position);
+  if (Math.abs(current.levels) <= GAIN_RESIDUAL_LEVELS) return removed;
+  let best: { gain: number; levels: number; imageData: PixelImageData } | null = null;
+  for (let step = 12; step <= 30; step += 1) {
+    const gain = step / 20;
+    const solved = solve(gain);
+    if (!solved) continue;
+    const { levels } = gradientAgreement(solved, alpha, window.position);
+    if (!best || Math.abs(levels) < Math.abs(best.levels)) best = { gain, levels, imageData: solved };
+  }
+  if (!best || Math.abs(best.levels) >= Math.abs(current.levels) / 2 || !clean(best.imageData, GAIN_RESIDUAL_LEVELS, true)) return removed;
+  return redo(best.gain, best.imageData);
 }

@@ -517,6 +517,68 @@ function expandToKnownMarkFootprint(
   return { x, y, width, height };
 }
 
+/** Near-black and near-white shares, and mean colour, of the untouched band around the mark (the corner's own look). */
+function getRingStats(
+  imageData: PixelImageData,
+  position: NonNullable<WatermarkMeta['position']>
+): { nearBlack: number; nearWhite: number; channelMeans: [number, number, number] } {
+  const border = Math.max(6, Math.ceil(position.width * 0.25));
+  const outer = getRegionStats(imageData, {
+    x: position.x - border,
+    y: position.y - border,
+    width: position.width + border * 2,
+    height: position.height + border * 2,
+  });
+  const inner = getRegionStats(imageData, position);
+  const count = outer.count - inner.count;
+  const sums: [number, number, number] = [0, 0, 0];
+  const left = Math.max(0, position.x - border);
+  const top = Math.max(0, position.y - border);
+  const right = Math.min(imageData.width, position.x + position.width + border);
+  const bottom = Math.min(imageData.height, position.y + position.height + border);
+  for (let y = top; y < bottom; y += 1) {
+    for (let x = left; x < right; x += 1) {
+      if (x >= position.x && x < position.x + position.width && y >= position.y && y < position.y + position.height) continue;
+      const index = (y * imageData.width + x) * 4;
+      for (let channel = 0; channel < 3; channel += 1) sums[channel] += imageData.data[index + channel];
+    }
+  }
+  if (count <= 0) return { nearBlack: 0, nearWhite: 0, channelMeans: [128, 128, 128] };
+  return {
+    nearBlack: (outer.nearBlack - inner.nearBlack) / count,
+    nearWhite: (outer.nearWhite - inner.nearWhite) / count,
+    channelMeans: [sums[0] / count, sums[1] / count, sums[2] / count],
+  };
+}
+
+/**
+ * Pixels inside the mark with a channel pinned at 0-1 or 254-255 where the surroundings keep that
+ * channel well away from the limit. A navy background has red near 0 and orange wood has blue
+ * near 0, so a fill that matches them is not clipping damage.
+ */
+function unnaturalClipping(
+  imageData: PixelImageData,
+  position: NonNullable<WatermarkMeta['position']>,
+  channelMeans: [number, number, number]
+): number {
+  let count = 0;
+  const right = Math.min(imageData.width, position.x + position.width);
+  const bottom = Math.min(imageData.height, position.y + position.height);
+  for (let y = Math.max(0, position.y); y < bottom; y += 1) {
+    for (let x = Math.max(0, position.x); x < right; x += 1) {
+      const index = (y * imageData.width + x) * 4;
+      for (let channel = 0; channel < 3; channel += 1) {
+        const value = imageData.data[index + channel];
+        if ((value <= 1 && channelMeans[channel] > 24) || (value >= 254 && channelMeans[channel] < 231)) {
+          count += 1;
+          break;
+        }
+      }
+    }
+  }
+  return count;
+}
+
 export function isBoundedTextureRepairSafe(
   source: PixelImageData,
   unsafeResult: PixelImageData,
@@ -527,10 +589,15 @@ export function isBoundedTextureRepairSafe(
   const unsafeStats = getRegionStats(unsafeResult, position);
   const repairedStats = getRegionStats(repaired, position);
   const tolerance = Math.max(4, Math.ceil(sourceStats.count * 0.01));
+  // The white mark hides how dark the corner really is: on a near-black background the marked
+  // pixels are lighter than the clean ones, so a faithful fill adds near-black pixels. Up to the
+  // share the untouched band around the mark has is the background coming back, not damage.
+  const ring = getRingStats(source, position);
+  const allowed = (inside: number, around: number) => Math.max(inside, Math.round(around * sourceStats.count)) + tolerance;
 
-  if (repairedStats.nearBlack > sourceStats.nearBlack + tolerance) return false;
-  if (repairedStats.nearWhite > sourceStats.nearWhite + tolerance) return false;
-  if (repairedStats.clipped > sourceStats.clipped + tolerance) return false;
+  if (repairedStats.nearBlack > allowed(sourceStats.nearBlack, ring.nearBlack)) return false;
+  if (repairedStats.nearWhite > allowed(sourceStats.nearWhite, ring.nearWhite)) return false;
+  if (unnaturalClipping(repaired, position, ring.channelMeans) > unnaturalClipping(source, position, ring.channelMeans) + tolerance) return false;
 
   const surrounding = getSurroundingLuminanceStats(source, position);
   if (surrounding === null) return true;

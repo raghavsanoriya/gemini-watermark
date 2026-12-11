@@ -13,6 +13,8 @@ import type { RepairQuality } from '@/types/media';
 
 /** Marks this small always get an MI-GAN pass after the reverse solve. */
 const TINY_MARK_SIZE = 18;
+/** The sizes Gemini stamps its sparkle at (0.5K/1K pictures and 2K/4K pictures). */
+const GEMINI_MARK_SIZES = new Set([48, 96]);
 import {
   hasMarkEvidence,
   locateMarkAnywhereByTemplate,
@@ -20,6 +22,7 @@ import {
   markScore,
   outlineResidual,
   OUTLINE_RESIDUAL_SCORE,
+  refineRemovalGain,
   removeMarkAt,
   type TemplateMatch,
 } from './template-search';
@@ -114,6 +117,11 @@ async function cleanOneMark(
     const disagree = !!match && !!box && (
       overlap(box, match.position) < 0.5
       || Math.max(box.width, match.position.width) / Math.min(box.width, match.position.width) > 1.15
+      // Gemini's own marks are 48px or 96px. Any other catalog size is the engine's local guess,
+      // and even 2px off matters: a 50px solve of a 48px mark leaves its outline, and the repair
+      // that follows paints a visible patch over a flat corner. A standard-size catalog match is
+      // kept, because the search does not know the newer 2K mark shape and fits it at the wrong size.
+      || (!GEMINI_MARK_SIZES.has(box.width) && box.width !== match.position.width)
     );
     if (disagree && match && box
       && match.score > (await markScore(original, box)) + 0.05) {
@@ -148,6 +156,9 @@ async function cleanOneMark(
       : last.meta,
   });
   if (!found) return untouched();
+  // A removal at the wrong opacity leaves a light or dark sparkle; redo it at the gain that clears it.
+  const refined = await refineRemovalGain(original, found.located);
+  if (refined !== found.located) found = { located: refined, result: repairDetectedResidual(original, refined) };
   // `located` is the reverse-alpha removal the rest of the pipeline builds on.
   const { located } = found;
   let result: ImageDataRemovalResult = found.result;

@@ -31,6 +31,17 @@ jobs:
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test
+      # Release gate: the site is not deployed unless every test picture comes back with its Gemini mark removed.
+      - run: npm run assets
+      - name: Gemini mark removal check
+        run: npm run test:removal
+      - name: Keep the removal report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: removal-report
+          path: reports/removal/
+          if-no-files-found: ignore
       - name: Build static Next.js export
         run: npm run build
         env:
