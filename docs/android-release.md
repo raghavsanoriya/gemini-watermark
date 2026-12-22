@@ -7,7 +7,7 @@ Everything needed to ship a Play Store release. Steps marked **(you)** need the 
 1. `npm run release:check`: lint, typecheck, unit tests, and the Gemini mark removal check (the release gate; about 8 minutes).
 2. With the release candidate's server deployed, run the removal check against it:
    `REMOVAL_API_URL=https://gemini-watermark-gamma.vercel.app/api/clean/ npm run test:removal`
-   (about 20 minutes, slowed by the rate limit; pictures over 4 MB go through the corner upload).
+   (pictures over 4 MB go through the corner upload).
 3. Build and install the APK on the emulator, then clean a picture under 4 MB, one over 4 MB, a batch and a ZIP, and save to the gallery and to a folder.
 
 ## Builds
@@ -34,8 +34,8 @@ Everything needed to ship a Play Store release. Steps marked **(you)** need the 
   GemClean removes the visible Gemini watermark (the sparkle in the corner) from pictures you made with Google Gemini.
 
   - Exact removal: GemClean knows the shape and strength of Gemini's mark and reverses it, so the picture underneath comes back instead of a blurred patch. Where the exact result would leave a trace, a content-aware fill repairs just the mark area.
-  - Full size: pictures keep their size. Large pictures send only the marked corner, and the rest never leaves your phone.
-  - One or many: clean one picture, up to 50 at once from your gallery, or a ZIP of pictures. Save to your gallery or a folder, or share.
+  - Full size: Gemini pictures keep their size. For large pictures, usually only the marked corner is sent. If no mark is found there, the whole picture is sent, compressed or scaled down to fit.
+  - One or many: clean one picture, many at once from your gallery, or a whole ZIP of pictures. Save to your gallery or a folder, share, or download more than 5 pictures as one ZIP.
   - Private: pictures are cleaned in memory on the GemClean server and never stored. No account, no ads, no analytics.
 
   Needs an internet connection. Only edit pictures you own or have the right to edit. GemClean removes the visible mark only; it does not remove Google's invisible SynthID watermark.
@@ -51,7 +51,7 @@ Everything needed to ship a Play Store release. Steps marked **(you)** need the 
 - **Encrypted in transit:** Yes (HTTPS).
 - **Users can request deletion:** not applicable; nothing is stored.
 - **No** location, contacts, identifiers, analytics, crash data or ads data are collected by the app.
-- The server keeps a client IP address in memory for up to 10 minutes for rate limiting; the host (Vercel) keeps standard request logs. Both are covered by the privacy policy.
+- The server does not keep client IP addresses (unless `GEMCLEAN_RATE_LIMIT` is set); the host (Vercel) keeps standard request logs, covered by the privacy policy.
 
 ## Content rating
 

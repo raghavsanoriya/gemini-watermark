@@ -143,7 +143,7 @@ async function clean(item: RemovalCase, input: Picture): Promise<{ output: Pictu
   }
   for (let attempt = 0; ; attempt += 1) {
     const response = await fetch(API_URL, { method: 'POST', body: form });
-    if (response.status === 429 && attempt < 5) {
+    if ((response.status === 429 || response.status === 503) && attempt < 5) {
       const wait = Number(response.headers.get('retry-after')) || 15;
       await new Promise((resolve) => setTimeout(resolve, wait * 1000));
       continue;

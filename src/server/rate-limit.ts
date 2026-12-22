@@ -1,9 +1,10 @@
 import { serverConfig } from './config';
 
 /**
- * Fixed-window limit per client address, kept in memory. Each server instance
- * counts separately (on Vercel, each warm function instance), so this curbs
- * casual abuse rather than enforcing an exact global quota.
+ * Optional fixed-window limit per client address, off unless GEMCLEAN_RATE_LIMIT is
+ * set. It is kept in memory and each server instance counts separately (on Vercel,
+ * each warm function instance), so it curbs casual abuse rather than enforcing an
+ * exact global quota.
  */
 const windows = new Map<string, { start: number; count: number }>();
 /** Addresses tracked at once. Beyond this the oldest windows are dropped, so memory stays bounded. */
@@ -22,6 +23,8 @@ export function clientAddress(request: Request): string {
 /** Records one use. Returns seconds to wait when the limit is reached, otherwise 0. */
 export function takeRateLimit(key: string, now = Date.now()): number {
   const { rateLimitCount, rateLimitWindowMs } = serverConfig;
+  // No limit: nothing to count, so no address is kept in memory either.
+  if (!Number.isFinite(rateLimitCount)) return 0;
   const current = windows.get(key);
   if (!current || now - current.start >= rateLimitWindowMs) {
     windows.delete(key);

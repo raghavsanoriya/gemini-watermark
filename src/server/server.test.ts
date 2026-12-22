@@ -1,8 +1,9 @@
 import sharp from 'sharp';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { cleanUploadedImage, MAX_INPUT_PIXELS } from './clean';
 import { serverConfig } from './config';
 import { HttpError } from './http';
+import { createCleanQueue } from './queue';
 import { positiveNumber } from './config';
 import { clientAddress, rateLimitEntryCount, resetRateLimitsForTests, takeRateLimit } from './rate-limit';
 import { readUpload, readUploadedFile } from './upload';
@@ -99,6 +100,15 @@ describe('server cleaning (in memory)', () => {
       { width: 10_000, height: 10_000, left: 0, top: 0 })).rejects.toMatchObject({ status: 413 });
   }, 120_000);
 
+  it('refuses a tiny upload that claims a large frame, and pictures no real camera or generator makes', async () => {
+    const tiny = await png(Buffer.alloc(8 * 8 * 3, 120), 8, 8, 'tiny.png');
+    await expect(cleanUploadedImage(tiny, { width: 6000, height: 4000, left: 0, top: 0 })).rejects.toMatchObject({ status: 400 });
+    await expect(cleanUploadedImage(tiny, { width: 6000, height: 4000, left: 5992, top: 3992 })).rejects.toMatchObject({ status: 400 });
+    await expect(cleanUploadedImage(tiny, { width: 999_999, height: 24, left: 0, top: 0 })).rejects.toMatchObject({ status: 413 });
+    await expect(cleanUploadedImage(tiny, { width: 0, height: 24, left: 0, top: 0 })).rejects.toMatchObject({ status: 400 });
+    await expect(cleanUploadedImage(await png(Buffer.alloc(5000 * 8 * 3, 120), 5000, 8, 'strip.png'))).rejects.toMatchObject({ status: 413 });
+  });
+
   it('reports images without a mark instead of returning a copy', async () => {
     const outcome = await cleanUploadedImage(await png(Buffer.alloc(64 * 64 * 3, 120), 64, 64, 'plain.png'));
     expect(outcome).toMatchObject({ applied: false, png: null });
@@ -188,8 +198,63 @@ describe('server settings', () => {
   });
 });
 
+describe('clean queue', () => {
+  const held = () => {
+    let release = () => {};
+    const done = new Promise<void>((resolve) => { release = resolve; });
+    return { done, release };
+  };
+
+  it('runs one clean at a time, in order, and frees the turn after a failure', async () => {
+    const inTurn = createCleanQueue();
+    const order: string[] = [];
+    let active = 0;
+    const work = (name: string, fail = false) => inTurn(async () => {
+      active += 1;
+      expect(active).toBe(1);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      active -= 1;
+      order.push(name);
+      if (fail) throw new Error(name);
+    });
+    const results = await Promise.allSettled([work('a'), work('b', true), work('c')]);
+    expect(order).toEqual(['a', 'b', 'c']);
+    expect(results.map((result) => result.status)).toEqual(['fulfilled', 'rejected', 'fulfilled']);
+    await work('d');
+    expect(order).toHaveLength(4);
+  });
+
+  it('answers 503 when the line is full, the wait is too long or the caller has gone', async () => {
+    const inTurn = createCleanQueue({ maxWaiting: 2, maxWaitMs: 30 });
+    const first = held();
+    const running = inTurn(() => first.done);
+    const gone = new AbortController();
+    const left = inTurn(async () => 'never', gone.signal);
+    const waiting = inTurn(async () => 'never');
+    await expect(inTurn(async () => 'never')).rejects.toMatchObject({ status: 503 });
+    gone.abort();
+    await expect(left).rejects.toMatchObject({ status: 503 });
+    await expect(waiting).rejects.toMatchObject({ status: 503 });
+    first.release();
+    await running;
+    await expect(inTurn(async () => 'ran')).resolves.toBe('ran');
+  });
+});
+
 describe('rate limit', () => {
-  beforeEach(() => resetRateLimitsForTests());
+  const configured = serverConfig.rateLimitCount;
+  beforeEach(() => {
+    resetRateLimitsForTests();
+    serverConfig.rateLimitCount = 20;
+  });
+  afterEach(() => { serverConfig.rateLimitCount = configured; });
+
+  it('is off by default: any number of images passes and no address is remembered', () => {
+    serverConfig.rateLimitCount = configured;
+    expect(configured).toBe(Infinity);
+    for (let index = 0; index < 1000; index += 1) expect(takeRateLimit('1.2.3.4', 1_000_000)).toBe(0);
+    expect(rateLimitEntryCount()).toBe(0);
+  });
 
   it('allows the configured number of images per window, then asks the client to wait', () => {
     const start = 1_000_000;

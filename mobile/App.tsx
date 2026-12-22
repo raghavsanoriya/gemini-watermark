@@ -25,11 +25,13 @@ import ranadeMedium from './assets/fonts/Ranade-Medium.ttf';
 import ranadeRegular from './assets/fonts/Ranade-Regular.ttf';
 import { createZipImageReader, ZipReadError } from './lib/zipImages';
 import type { ZipSkips } from './lib/zipImages';
+import { createZipWriter } from './lib/zipWriter';
 
 /** EXPO_PUBLIC_CLEAN_API points a development run at a local server; builds use the hosted one. */
 const CLEAN_API = process.env.EXPO_PUBLIC_CLEAN_API || 'https://gemini-watermark-gamma.vercel.app/api/clean/';
 const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
-const MAX_OUTPUT_BYTES = 48 * 1024 * 1024;
+/** A guard against a runaway response, above what the largest upload can come back as (24 MP is 96 MB of raw pixels). */
+const MAX_OUTPUT_BYTES = 128 * 1024 * 1024;
 /** The server decodes at most 24 MP; Gemini's largest outputs are about 17 MP. */
 const MAX_UPLOAD_PIXELS = 24_000_000;
 /** Measured on 2K and 4K Gemini sizes: q95 to q82 JPEG keeps the exact removal working at full size. */
@@ -45,20 +47,19 @@ const UPLOAD_CORNER_MIN = 768;
 const CORNER_TYPES = ['image/png', 'image/webp'];
 /** Covers the upload, the server's work and the download of the cleaned image. */
 const CLEAN_TIMEOUT_MS = 65_000;
+/** A busy server is asked again quietly, this often and this many times, before the picture counts as failed. */
+const BUSY_RETRY_MS = 5_000;
+const BUSY_RETRIES = 6;
 const KEEP_AWAKE_TAG = 'gemclean-cleaning';
 const PRIVACY_URL = 'https://raghavsanoriya.github.io/gemini-watermark/privacy/';
-/** Pictures in one batch, from the gallery or a ZIP. */
-const MAX_BATCH = 50;
-/** The ZIP file itself, checked before it is read. */
-const MAX_ZIP_BYTES = 200 * 1024 * 1024;
-const ZIP_LIMITS = { maxImages: MAX_BATCH, maxEntryBytes: 40 * 1024 * 1024, maxTotalBytes: 300 * 1024 * 1024 };
+/** One ZIP picture is inflated in memory, so a damaged or hostile entry past this would crash the app. */
+const MAX_ZIP_ENTRY_BYTES = 128 * 1024 * 1024;
 /** The archive is read in pieces of this size, so it is never in memory whole. */
 const ZIP_CHUNK_BYTES = 1024 * 1024;
-/** The server's own limit (GEMCLEAN_RATE_LIMIT over GEMCLEAN_RATE_WINDOW_MINUTES); a batch pauses when it is reached. */
-const SERVER_LIMIT_NOTE = 'The cleaner takes about 20 pictures every 10 minutes. A larger batch pauses and continues on its own.';
-/** Used when a refusal does not say how long to wait. */
-const DEFAULT_WAIT_SECONDS = 60;
-const MAX_WAIT_SECONDS = 15 * 60;
+/** With more cleaned pictures than this, a batch offers one ZIP as its main download. */
+const ZIP_DOWNLOAD_OVER = 5;
+/** A ZIP without the 64-bit extension ends at 4 GB; a bigger batch continues in a second file. */
+const ZIP_PART_BYTES = 2 * 1024 * 1024 * 1024;
 
 void SplashScreen.preventAutoHideAsync();
 
@@ -219,18 +220,19 @@ type BatchItem = {
   note: string;
   /** Whether trying the same picture again could help. */
   retry: boolean;
+  /** Saved to the gallery. */
   saved: boolean;
+  /** Saved in a downloaded ZIP. */
+  zipped: boolean;
 };
 
 /** `ready`: picked, not started. `stopped`: cancelled with pictures still queued. */
-type BatchPhase = 'opening' | 'ready' | 'running' | 'waiting' | 'stopped' | 'done';
+type BatchPhase = 'opening' | 'ready' | 'running' | 'stopped' | 'done';
 
 type Batch = {
   items: BatchItem[];
   phase: BatchPhase;
-  /** When a paused batch carries on, in epoch milliseconds. */
-  resumeAt: number | null;
-  /** What the batch's source left out (pictures over the limit, unreadable entries). */
+  /** What the batch's source left out (unreadable or oversized entries). */
   notice: string;
   /** The folder ZIP entries were written to, removed with the batch. */
   folderUri: string | null;
@@ -428,15 +430,8 @@ class PlainError extends Error {
   }
 }
 
-/** The server's per-address limit was reached; `waitSeconds` comes from its Retry-After header. */
-class RateLimited extends PlainError {
-  readonly waitSeconds: number | null;
-
-  constructor(message: string, waitSeconds: number | null) {
-    super(message, true);
-    this.waitSeconds = waitSeconds;
-  }
-}
+/** The server is cleaning other pictures (503); the same upload works once its turn comes. */
+class ServerBusy extends PlainError {}
 
 /** Thrown by preparation when its run was cancelled; the run ends silently. */
 class Cancelled extends Error {}
@@ -525,51 +520,17 @@ function cleanedName(sourceName: string): string {
   return `${stem || 'picture'}-cleaned.png`;
 }
 
-/** The time left on a pause, as m:ss. */
-function countdown(milliseconds: number): string {
-  const seconds = Math.max(0, Math.ceil(milliseconds / 1000));
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
-}
-
-/** Resolves true after `ms`, or false at once when the signal aborts. */
-function wait(ms: number, signal: AbortSignal): Promise<boolean> {
-  return new Promise((resolve) => {
-    if (signal.aborted) {
-      resolve(false);
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve(false);
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve(true);
-    }, ms);
-    signal.addEventListener('abort', onAbort);
-  });
-}
-
 /**
  * Turns a refused upload into a sentence the app writes itself, chosen by status. The server's own
  * text is written for the web app, so it is never shown here.
  */
-function refusalMessage(response: {
-  status: number;
-  headers: { get(name: string): string | null };
-}): { text: string; retry: boolean } {
-  const { status } = response;
-  if (status === 429) {
-    const seconds = Number(response.headers.get('retry-after'));
-    if (Number.isFinite(seconds) && seconds > 0) {
-      return { text: `Too many cleans in a short time. Try again in ${plural(Math.max(1, Math.ceil(seconds / 60)), 'minute')}.`, retry: true };
-    }
-    return { text: 'Too many cleans in a short time. Try again in a few minutes.', retry: true };
-  }
+function refusalMessage(status: number): { text: string; retry: boolean } {
+  if (status === 429) return { text: 'The cleaning service is busy. Try again in a moment.', retry: true };
   if (status === 400) return { text: 'The image did not arrive in a form the cleaner could read. Choose another image.', retry: false };
-  if (status === 413) return { text: 'This image is too large for the cleaner. It accepts up to 4 MB and 24 megapixels. Choose a smaller copy.', retry: false };
+  if (status === 413) return { text: 'The cleaner could not take this image at its size. Choose a smaller copy.', retry: false };
   if (status === 415) return { text: 'This file type is not supported. Choose a PNG, JPG or WebP image.', retry: false };
   if (status === 422) return { text: 'The cleaner could not read this image. Choose another copy.', retry: false };
+  if (status === 503) return { text: 'The cleaning service is busy. Try again in a moment.', retry: true };
   if (status >= 500) return { text: 'The cleaning service had a problem. Try again in a moment.', retry: true };
   return { text: 'The image could not be cleaned. Try again in a moment.', retry: true };
 }
@@ -733,10 +694,13 @@ async function prepareUpload(image: LocalImage, isCancelled: () => boolean, onPr
     full = await fullContext.renderAsync();
     fullWidth = full.width;
     stopIfCancelled();
-    // A picture whose size was unknown (a ZIP entry the decoder could not measure) is checked here.
-    const fullPixels = full.width * full.height;
-    if (!pixels && fullPixels > MAX_UPLOAD_PIXELS) {
-      throw new PlainError('This image is too large for the cleaner. It accepts up to 4 MB and 24 megapixels. Choose a smaller copy.', false);
+    // A picture whose size was unknown (a ZIP entry the decoder could not measure) is measured here. One
+    // over the pixel cap starts again with its size known, so it is scaled like any other.
+    if (!pixels && full.width * full.height > MAX_UPLOAD_PIXELS) {
+      const measured = { ...image, width: full.width, height: full.height };
+      releaseQuietly(full);
+      full = null;
+      return await prepareUpload(measured, isCancelled, onPreparing);
     }
     // A lossless copy only helps when the source is in a format the server refuses (HEIC, GIF) or was
     // just scaled; re-encoding an oversized PNG as PNG rarely brings it under the limit.
@@ -780,16 +744,29 @@ async function prepareUpload(image: LocalImage, isCancelled: () => boolean, onPr
 /**
  * Sends one picture to the cleaner and writes the result to the cache. Shared by the single-picture
  * screen and the batch. Returns null when the run stopped being current (cancelled or replaced);
- * throws `Cancelled`, a `PlainError` (a `RateLimited` on 429) or an `aborted` Error otherwise.
+ * throws `Cancelled`, a `PlainError` or an `aborted` Error otherwise.
  */
 async function cleanImage(input: LocalImage, run: Run, current: () => boolean, onPreparing: () => void): Promise<CleanOutcome | null> {
-  const first = await cleanOnce(input, run, current, onPreparing, true);
+  const first = await cleanWhenFree(input, run, current, onPreparing, true);
   // A large picture is sent as its marked corner. If that corner holds no mark, the mark may sit
   // elsewhere (a collage, a cropped picture), so the whole picture is scanned too.
   if (first?.kind === 'nothing' && first.viaCorner && !first.unsafe && current()) {
-    return cleanOnce(input, run, current, onPreparing, false);
+    return cleanWhenFree(input, run, current, onPreparing, false);
   }
   return first;
+}
+
+/** Sends a picture, asking again for a while when the server is busy with others. */
+async function cleanWhenFree(input: LocalImage, run: Run, current: () => boolean, onPreparing: () => void, allowCorner: boolean): Promise<CleanOutcome | null> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await cleanOnce(input, run, current, onPreparing, allowCorner);
+    } catch (error) {
+      if (!(error instanceof ServerBusy) || attempt >= BUSY_RETRIES) throw error;
+      await new Promise((resolve) => setTimeout(resolve, BUSY_RETRY_MS));
+      if (!current()) return null;
+    }
+  }
 }
 
 async function cleanOnce(input: LocalImage, run: Run, current: () => boolean, onPreparing: () => void, allowCorner: boolean): Promise<CleanOutcome | null> {
@@ -821,7 +798,7 @@ async function cleanOnce(input: LocalImage, run: Run, current: () => boolean, on
       form.append('cropLeft', String(corner.left));
       form.append('cropTop', String(corner.top));
     }
-    // The limit covers the request and the download of the body; it is cleared in the finally below.
+    // The timeout covers the request and the download of the body; it is cleared in the finally below.
     timeout = setTimeout(() => {
       run.reason = 'timeout';
       run.controller.abort();
@@ -838,11 +815,8 @@ async function cleanOnce(input: LocalImage, run: Run, current: () => boolean, on
     const contentType = response.headers.get('content-type') ?? '';
 
     if (!response.ok) {
-      const refusal = refusalMessage(response);
-      if (response.status === 429) {
-        const seconds = Number(response.headers.get('retry-after'));
-        throw new RateLimited(refusal.text, Number.isFinite(seconds) && seconds > 0 ? seconds : null);
-      }
+      const refusal = refusalMessage(response.status);
+      if (response.status === 503) throw new ServerBusy(refusal.text);
       throw new PlainError(refusal.text, refusal.retry);
     }
     if (contentType.includes('application/json')) {
@@ -945,7 +919,6 @@ function AppContent() {
   const [folderSaving, setFolderSaving] = useState(false);
   const [picking, setPicking] = useState<'gallery' | 'zip' | null>(null);
   const [batch, setBatchState] = useState<Batch | null>(null);
-  const [now, setNow] = useState(() => Date.now());
   const runRef = useRef<Run | null>(null);
   const batchRef = useRef<Batch | null>(null);
   const batchRunRef = useRef<Run | null>(null);
@@ -954,6 +927,9 @@ function AppContent() {
   const savingRef = useRef(false);
   const sharingRef = useRef(false);
   const folderRef = useRef(false);
+  /** Pictures already in the ZIP being written, or null when none is. */
+  const [zipping, setZipping] = useState<number | null>(null);
+  const zippingRef = useRef(false);
   const pickingRef = useRef(false);
   /** What the glass dock blurs on Android: the scrolling screen behind it. */
   const blurTargetRef = useRef<ComponentRef<typeof View> | null>(null);
@@ -968,7 +944,7 @@ function AppContent() {
 
   // The screen stays on while a picture or a batch is being cleaned: Android pauses the app when
   // the screen sleeps, which would stall a long batch halfway. It is released as soon as work ends.
-  const working = stage === 'cleaning' || batch?.phase === 'running' || batch?.phase === 'waiting';
+  const working = stage === 'cleaning' || batch?.phase === 'running' || zipping !== null;
   useEffect(() => {
     if (!working) return;
     activateKeepAwakeAsync(KEEP_AWAKE_TAG).catch(() => undefined);
@@ -976,19 +952,6 @@ function AppContent() {
       deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => undefined);
     };
   }, [working]);
-
-  // A paused batch shows its countdown, a second at a time, only while it waits.
-  const waiting = batch?.phase === 'waiting';
-  useEffect(() => {
-    if (!waiting) return;
-    const tick = () => setNow(Date.now());
-    const first = setTimeout(tick, 0);
-    const timer = setInterval(tick, 1000);
-    return () => {
-      clearTimeout(first);
-      clearInterval(timer);
-    };
-  }, [waiting]);
 
   const showOriginal = holding && stage === 'complete';
   const preview = useMemo(
@@ -1040,6 +1003,10 @@ function AppContent() {
 
   /** Back to the start screen, from either the single picture or a batch. */
   const startOver = () => {
+    if (zippingRef.current) {
+      Alert.alert('Still making the ZIP', 'Wait for the download to finish before leaving.');
+      return;
+    }
     const leave = () => {
       runRef.current?.controller.abort();
       runRef.current = null;
@@ -1052,7 +1019,7 @@ function AppContent() {
       setHolding(false);
       say('');
     };
-    const unsaved = batchRef.current?.items.some((item) => item.status === 'cleaned' && !item.saved);
+    const unsaved = batchRef.current?.items.some((item) => item.status === 'cleaned' && !item.saved && !item.zipped);
     if (unsaved) {
       Alert.alert('Leave this batch?', 'Cleaned pictures you have not saved will be removed from this device.', [
         { text: 'Stay', style: 'cancel' },
@@ -1092,9 +1059,9 @@ function AppContent() {
         note: 'Waiting to be cleaned',
         retry: true,
         saved: false,
+        zipped: false,
       })),
       phase: 'ready',
-      resumeAt: null,
       notice,
       folderUri,
     });
@@ -1108,17 +1075,17 @@ function AppContent() {
       const picked = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ['images'],
         allowsMultipleSelection: true,
-        selectionLimit: MAX_BATCH,
+        // 0 asks for as many as Android's own picker allows (usually 100 at a time).
+        selectionLimit: 0,
         quality: 1,
       });
       if (picked.canceled || !picked.assets.length) return;
-      const images = picked.assets.slice(0, MAX_BATCH).map(fromPickerAsset);
+      const images = picked.assets.map(fromPickerAsset);
       if (images.length === 1) {
         openSingle(images[0]);
         return;
       }
-      const left = picked.assets.length - images.length;
-      openBatch(images, left > 0 ? `${plural(left, 'picture')} over the limit of ${MAX_BATCH} left out.` : '', null);
+      openBatch(images, '', null);
     } catch {
       Alert.alert('Could not open your gallery', 'Try again.');
     } finally {
@@ -1154,15 +1121,11 @@ function AppContent() {
       }
       const archive = new File(asset.uri);
       const size = asset.size ?? archive.size ?? 0;
-      if (size > MAX_ZIP_BYTES) {
-        Alert.alert('ZIP too large', `Choose a ZIP of up to ${MAX_ZIP_BYTES / 1024 / 1024} MB.`);
-        return;
-      }
       if (!size) throw new ZipReadError('empty');
 
       folder = new Directory(Paths.cache, `gemclean-zip-${Date.now()}`);
       folder.create({ intermediates: true, idempotent: true });
-      const reader = createZipImageReader(ZIP_LIMITS);
+      const reader = createZipImageReader({ maxEntryBytes: MAX_ZIP_ENTRY_BYTES });
       const images: LocalImage[] = [];
       const handle = archive.open(FileMode.ReadOnly);
       try {
@@ -1286,16 +1249,13 @@ function AppContent() {
     say(result ? 'Scan cancelled. The cleaned picture is unchanged.' : 'Cleaning cancelled. The picture is unchanged.');
   };
 
-  /**
-   * Cleans the queued pictures one at a time. When the server's limit is reached the batch pauses for
-   * as long as the server asks and then carries on; nothing is marked failed for it.
-   */
+  /** Cleans the queued pictures one at a time, without pauses, until none are left. */
   const runBatch = async () => {
     if (batchRunRef.current || !batchRef.current) return;
     const run: Run = { controller: new AbortController(), reason: null };
     batchRunRef.current = run;
     const current = () => batchRunRef.current === run;
-    patchBatch({ phase: 'running', resumeAt: null });
+    patchBatch({ phase: 'running' });
     try {
       while (current()) {
         const next = batchRef.current?.items.find((item) => item.status === 'queued');
@@ -1321,15 +1281,6 @@ function AppContent() {
           }
         } catch (error) {
           if (!current() || error instanceof Cancelled) break;
-          if (error instanceof RateLimited) {
-            const seconds = Math.min(MAX_WAIT_SECONDS, Math.max(5, error.waitSeconds ?? DEFAULT_WAIT_SECONDS));
-            patchItem(next.id, { status: 'queued', note: 'Waiting to be cleaned' });
-            patchBatch({ phase: 'waiting', resumeAt: Date.now() + seconds * 1000 });
-            const resumed = await wait(seconds * 1000, run.controller.signal);
-            if (!resumed || !current()) break;
-            patchBatch({ phase: 'running', resumeAt: null });
-            continue;
-          }
           const timedOut = itemRun.reason === 'timeout';
           patchItem(next.id, {
             status: 'failed',
@@ -1344,7 +1295,7 @@ function AppContent() {
       if (current()) {
         batchRunRef.current = null;
         const left = batchRef.current?.items.some((item) => item.status === 'queued');
-        patchBatch({ phase: left ? 'stopped' : 'done', resumeAt: null });
+        patchBatch({ phase: left ? 'stopped' : 'done' });
       }
     }
   };
@@ -1367,7 +1318,6 @@ function AppContent() {
       commitBatch({
         ...current,
         phase: 'stopped',
-        resumeAt: null,
         items: current.items.map((entry) => (entry.status === 'cleaning' ? { ...entry, status: 'queued', note: 'Waiting to be cleaned' } : entry)),
       });
     }
@@ -1476,6 +1426,63 @@ function AppContent() {
     }
   };
 
+  /** Writes every cleaned picture of the batch into one ZIP, in a folder the person picks. */
+  const downloadZip = async () => {
+    const items = batchRef.current?.items.filter((item) => item.status === 'cleaned' && item.result) ?? [];
+    if (!items.length || zippingRef.current || folderRef.current) return;
+    zippingRef.current = true;
+    const files: File[] = [];
+    try {
+      let folder: Directory;
+      try {
+        folder = await Directory.pickDirectoryAsync();
+      } catch (error) {
+        // Closing the folder picker is not an error worth a message.
+        if (!/cancel/i.test(error instanceof Error ? error.message : String(error))) {
+          Alert.alert('Could not open your folders', 'Try again, or save to the gallery instead.');
+        }
+        return;
+      }
+      setZipping(0);
+      const stamp = new Date().toISOString().slice(0, 19).replace(/\D/g, '');
+      let next = 0;
+      while (next < items.length) {
+        const file = folder.createFile(`gemclean-${stamp}${files.length ? `-part${files.length + 1}` : ''}.zip`, 'application/zip');
+        files.push(file);
+        const output = file.open(FileMode.WriteOnly);
+        try {
+          const zip = createZipWriter((bytes) => output.writeBytes(bytes));
+          while (next < items.length && zip.size < ZIP_PART_BYTES) {
+            const image = items[next].result!;
+            const input = new File(image.uri).open(FileMode.ReadOnly);
+            try {
+              await zip.add(image.name, async () => {
+                const piece = await input.readBytes(ZIP_CHUNK_BYTES);
+                return piece.length ? piece : null;
+              });
+            } finally {
+              input.close();
+            }
+            next += 1;
+            setZipping(next);
+          }
+          await zip.finish();
+        } finally {
+          output.close();
+        }
+      }
+      for (const item of items) patchItem(item.id, { zipped: true });
+      Alert.alert('ZIP saved', `${plural(items.length, 'cleaned picture')} saved in ${files.length === 1 ? 'one ZIP' : `${files.length} ZIP files`} in ${folder.name || 'the folder you chose'}.`);
+    } catch {
+      // A half-written archive would look finished but not open, so it is removed.
+      for (const file of files) deleteQuietly(file.uri);
+      Alert.alert('Could not make the ZIP', 'The folder may not accept new files, or the phone may be out of space. Choose another folder, or save to the gallery.');
+    } finally {
+      zippingRef.current = false;
+      setZipping(null);
+    }
+  };
+
   const share = async () => {
     if (!result || sharingRef.current) return;
     sharingRef.current = true;
@@ -1527,7 +1534,6 @@ function AppContent() {
       case 'opening': return 'Opening the ZIP…';
       case 'ready': return `${plural(counts.total, 'picture')} ready to clean.`;
       case 'running': return `Cleaning picture ${Math.min(counts.finished + 1, counts.total)} of ${counts.total}…`;
-      case 'waiting': return `The cleaner's limit was reached. Continuing in ${countdown((batch.resumeAt ?? now) - now)}.`;
       case 'stopped': return `Stopped. ${plural(counts.queued, 'picture')} not cleaned yet.`;
       case 'done': return [
         `${counts.cleaned} cleaned`,
@@ -1545,11 +1551,11 @@ function AppContent() {
       if (batch.phase === 'ready') {
         return <View style={styles.dockFill}><ActionButton label={`Clean ${plural(counts.total, 'picture')}`} icon="zap" onPress={() => void runBatch()} /></View>;
       }
-      if (batch.phase === 'running' || batch.phase === 'waiting') {
+      if (batch.phase === 'running') {
         return (
           <>
             <View style={styles.dockFill}>
-              <ActionButton label={batch.phase === 'waiting' ? 'Paused' : `${counts.finished} of ${counts.total} done`} onPress={() => {}} disabled busy />
+              <ActionButton label={`${counts.finished} of ${counts.total} done`} onPress={() => {}} disabled busy />
             </View>
             <DockButton icon="x" label="Stop" onPress={cancelBatch} accessibilityLabel="Stop the batch" />
           </>
@@ -1557,6 +1563,29 @@ function AppContent() {
       }
       if (batch.phase === 'stopped' || batch.phase === 'done') {
         if (!counts.cleaned) return null;
+        if (counts.cleaned > ZIP_DOWNLOAD_OVER) {
+          return (
+            <>
+              <DockButton
+                icon={counts.unsaved ? 'image' : 'check'}
+                label={counts.unsaved ? 'Gallery' : 'Saved'}
+                onPress={() => void saveAllToGallery()}
+                busy={saving}
+                disabled={saving || !counts.unsaved}
+                accessibilityLabel={counts.unsaved ? `Save ${plural(counts.unsaved, 'picture')} to gallery` : 'All pictures are in your gallery'}
+              />
+              <View style={styles.dockFill}>
+                <ActionButton
+                  label={zipping === null ? `Download ${counts.cleaned} as ZIP` : `Zipping ${zipping} of ${counts.cleaned}…`}
+                  icon="download"
+                  onPress={() => void downloadZip()}
+                  disabled={zipping !== null || folderSaving}
+                  busy={zipping !== null}
+                />
+              </View>
+            </>
+          );
+        }
         return (
           <>
             <DockButton icon="folder" label="Folder" onPress={() => void saveToFolder(cleanedImages)} busy={folderSaving} disabled={folderSaving} accessibilityLabel="Save all cleaned pictures to a folder" />
@@ -1651,19 +1680,19 @@ function AppContent() {
                 tone="green"
                 icon="image"
                 title="From your gallery"
-                text={`One picture, or up to ${MAX_BATCH} at once.`}
+                text="One picture, or many at once."
                 detail="PNG, JPG, WebP or HEIC"
                 onPress={() => void pickImages()}
                 busy={picking === 'gallery'}
                 disabled={picking !== null}
-                accessibilityLabel={`Choose pictures from your gallery, up to ${MAX_BATCH}`}
+                accessibilityLabel="Choose one or more pictures from your gallery"
               />
               <StartCard
                 tone="plain"
                 icon="archive"
                 title="A ZIP of pictures"
-                text={`Up to ${MAX_BATCH} pictures from one archive.`}
-                detail={`ZIP files up to ${MAX_ZIP_BYTES / 1024 / 1024} MB`}
+                text="Every picture in one archive."
+                detail="ZIP files of any size"
                 onPress={() => void importZip()}
                 busy={picking === 'zip'}
                 disabled={picking !== null}
@@ -1763,12 +1792,11 @@ function AppContent() {
               </View>
             </View>
 
-            {(batch.notice || (batch.phase === 'ready' && counts.total > 20)) && (
+            {batch.notice ? (
               <View style={styles.noteBlock}>
-                {batch.notice ? <Text style={styles.statusNote}>{batch.notice}</Text> : null}
-                {batch.phase === 'ready' && counts.total > 20 ? <Text style={styles.statusNote}>{SERVER_LIMIT_NOTE}</Text> : null}
+                <Text style={styles.statusNote}>{batch.notice}</Text>
               </View>
-            )}
+            ) : null}
 
             <View style={styles.listHead}>
               <Text style={styles.listTitle}>Pictures</Text>
@@ -1780,6 +1808,7 @@ function AppContent() {
 
             {(batch.phase === 'stopped' || batch.phase === 'done') && (
               <View style={styles.actions}>
+                {counts.cleaned > ZIP_DOWNLOAD_OVER && <ActionButton label={folderSaving ? 'Saving…' : 'Save separately to a folder'} icon="folder" onPress={() => void saveToFolder(cleanedImages)} disabled={folderSaving || zipping !== null} busy={folderSaving} variant="secondary" />}
                 {counts.queued > 0 && <ActionButton label={`Continue with ${plural(counts.queued, 'picture')}`} icon="play" onPress={() => void runBatch()} variant="secondary" />}
                 {counts.retryable > 0 && <ActionButton label={`Try ${plural(counts.retryable, 'failed picture')} again`} icon="rotate-ccw" onPress={retryFailed} variant="secondary" />}
                 <ActionButton label="Start a new batch" onPress={startOver} variant="quiet" />
@@ -1838,7 +1867,6 @@ function BatchRow({ item }: { item: BatchItem }) {
 /** One sentence on what a ZIP left out, or nothing when it left nothing out. */
 function describeSkips(skips: ZipSkips): string {
   const parts = [
-    skips.overLimit ? `${plural(skips.overLimit, 'picture')} over the limit of ${MAX_BATCH}` : '',
     skips.tooLarge ? `${plural(skips.tooLarge, 'picture')} too large to open` : '',
     skips.unreadable ? `${plural(skips.unreadable, 'picture')} that could not be read` : '',
   ].filter(Boolean);

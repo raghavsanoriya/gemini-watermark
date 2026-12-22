@@ -54,14 +54,15 @@ Builds that are not a static export (`next dev`, `next start`, Vercel) add an op
 
 - No accounts, credits, or storage. The server cleans the image **in memory** with the same pipeline as the browser (reverse-alpha, residual check, MI-GAN) and returns the PNG in the same response. Nothing is written to disk.
 - Images only, up to 4 MB by default (Vercel rejects request bodies over 4.5 MB). Larger files and video stay on the free local mode.
-- A simple per-address limit (20 images per 10 minutes by default) curbs abuse. It is kept in memory per server instance, so it is best-effort rather than an exact global quota.
+- Each server instance cleans one image at a time. Others wait in line for up to 20 seconds, then get a 503 and can try again.
+- There is no limit on how many images can be cleaned. The endpoint is public, so set `GEMCLEAN_RATE_LIMIT` if strangers start using up the hosting quota. That limit is kept in memory per server instance, so it is best-effort rather than an exact global quota.
 
 The API route is `src/app/api/clean/route.server.ts`. The `.server.ts` suffix keeps it out of the GitHub Pages export, which stays fully local.
 
 | Variable | Purpose |
 | --- | --- |
 | `GEMCLEAN_MAX_UPLOAD_MB` and `NEXT_PUBLIC_SERVER_MAX_UPLOAD_MB` | Upload limit (server and UI). Keep them equal and at most 4 on Vercel. |
-| `GEMCLEAN_RATE_LIMIT`, `GEMCLEAN_RATE_WINDOW_MINUTES` | Images per address per window. |
+| `GEMCLEAN_RATE_LIMIT`, `GEMCLEAN_RATE_WINDOW_MINUTES` | Optional. Images per address per window (window defaults to 10 minutes). No limit when unset. If you set it, update the privacy page: addresses are then kept in memory for the window. |
 
 Deploying to Vercel needs no environment variables. The build downloads the MI-GAN model, and `outputFileTracingIncludes` ships it with the clean function.
 

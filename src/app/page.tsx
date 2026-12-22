@@ -130,7 +130,7 @@ export default function Home() {
               <tr><th scope="row">Images</th><td>PNG, JPG, WebP and HEIC</td><td>The same size and format; HEIC comes back as PNG</td></tr>
               <tr><th scope="row">Video</th><td>MP4, MOV, WebM, MKV, MPG and MPEG, when your browser can decode them</td><td>MP4 with H.264</td></tr>
               <tr><th scope="row">Long video</th><td>Over 120 seconds or 500 MB asks before it starts</td><td>Depends on browser codec support and device memory</td></tr>
-              {SERVER_MODE && <tr><th scope="row">Server mode</th><td>One image up to 4 MB, 20 every 10 minutes</td><td>A PNG in the same response, nothing stored</td></tr>}
+              {SERVER_MODE && <tr><th scope="row">Server mode</th><td>One image at a time, up to 4 MB</td><td>A PNG in the same response, nothing stored</td></tr>}
               <tr><th scope="row">Multiple marks</th><td>Up to four visible marks in one image</td><td>Each detected region is repaired in a bounded pass</td></tr>
             </tbody>
           </table>

@@ -1,6 +1,7 @@
 import { cleanUploadedImage } from '@/server/clean';
 import { handle, HttpError } from '@/server/http';
 import { serverConfig } from '@/server/config';
+import { cleanInTurn } from '@/server/queue';
 import { clientAddress, takeRateLimit } from '@/server/rate-limit';
 import { readUpload } from '@/server/upload';
 
@@ -20,7 +21,7 @@ export const POST = handle(async (request: Request) => {
   }
   // A picture over the upload limit arrives as just its marked corner, with the frame it sits in.
   const { file, frame } = await readUpload(request, serverConfig.maxUploadBytes);
-  const outcome = await cleanUploadedImage(file, frame);
+  const outcome = await cleanInTurn(() => cleanUploadedImage(file, frame), request.signal);
   if (!outcome.png) {
     return Response.json({ applied: false, repairMode: outcome.repairMode, message: outcome.message });
   }

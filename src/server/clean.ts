@@ -1,5 +1,6 @@
 import sharp, { type Metadata } from 'sharp';
 import { cleanImageData } from '@/lib/processors/pipeline';
+import { markCorner } from '@/lib/upload-corner';
 import { serverConfig } from './config';
 import { HttpError } from './http';
 import type { UploadFrame } from './upload';
@@ -13,6 +14,31 @@ const ACCEPTED_FORMATS = new Set(['png', 'jpeg', 'webp']);
  * 40 MP PNG of ~130 KB used to take over 1 GB of memory, so the cap stays close to need.
  */
 export const MAX_INPUT_PIXELS = 24_000_000;
+/** Longest side over shortest. Far past any real picture; a 999999x24 strip used to exhaust the server's memory. */
+export const MAX_ASPECT_RATIO = 40;
+
+/** Refuses a size the engine should not be asked to work on, before any pixels are allocated. */
+function checkSize(width: number, height: number): void {
+  if (width * height > MAX_INPUT_PIXELS) {
+    throw new HttpError(413, 'This image has too many pixels for server processing. Use "This device" instead.');
+  }
+  if (Math.max(width, height) > Math.min(width, height) * MAX_ASPECT_RATIO) {
+    throw new HttpError(413, 'This image is too long and narrow for server processing. Use "This device" instead.');
+  }
+}
+
+/**
+ * An uploaded corner must be exactly the corner the app cuts for a picture of that size. Without
+ * this, a 95-byte upload could claim a 24 MP frame and cost the server a full-size clean.
+ */
+function checkFrame(frame: UploadFrame, cornerWidth: number, cornerHeight: number): void {
+  if (frame.width < 1 || frame.height < 1) throw new HttpError(400, 'The frame has no size.');
+  checkSize(frame.width, frame.height);
+  const expected = markCorner(frame.width, frame.height);
+  if (cornerWidth !== expected.width || cornerHeight !== expected.height || frame.left !== expected.left || frame.top !== expected.top) {
+    throw new HttpError(400, 'The uploaded corner does not match the frame it names.');
+  }
+}
 
 export interface CleanOutcome {
   applied: boolean;
@@ -31,12 +57,6 @@ export interface CleanOutcome {
  * rest of the frame is the corner's average colour: flat, so no search can find a mark in it.
  */
 function placeInFrame(corner: Uint8ClampedArray, cornerWidth: number, cornerHeight: number, frame: UploadFrame): Uint8ClampedArray {
-  if (frame.width < 1 || frame.height < 1 || frame.width * frame.height > MAX_INPUT_PIXELS) {
-    throw new HttpError(413, 'This image has too many pixels for server processing. Use "This device" instead.');
-  }
-  if (frame.left + cornerWidth > frame.width || frame.top + cornerHeight > frame.height) {
-    throw new HttpError(400, 'The uploaded corner does not fit inside the frame it names.');
-  }
   const sums = [0, 0, 0];
   for (let index = 0; index < corner.length; index += 4) {
     for (let channel = 0; channel < 3; channel += 1) sums[channel] += corner[index + channel];
@@ -85,9 +105,9 @@ export async function cleanUploadedImage(file: File, frame: UploadFrame | null =
   if (!header.format || !ACCEPTED_FORMATS.has(header.format)) {
     throw new HttpError(415, 'Server processing accepts PNG, JPG, and WEBP images.');
   }
-  if (!header.width || !header.height || header.width * header.height > MAX_INPUT_PIXELS) {
-    throw new HttpError(413, 'This image has too many pixels for server processing. Use "This device" instead.');
-  }
+  if (!header.width || !header.height) throw new HttpError(422, 'This image could not be decoded.');
+  checkSize(header.width, header.height);
+  if (frame) checkFrame(frame, header.width, header.height);
 
   let decoded: { data: Buffer; info: { width: number; height: number } };
   try {
@@ -100,6 +120,8 @@ export async function cleanUploadedImage(file: File, frame: UploadFrame | null =
     throw new HttpError(422, 'This image could not be decoded.');
   }
   const { data, info } = decoded;
+  // A rotation flag swaps the sides on decoding, so the corner is checked again as it will be placed.
+  if (frame) checkFrame(frame, info.width, info.height);
   const pixelsIn = new Uint8ClampedArray(data.buffer, data.byteOffset, data.byteLength);
   const input = frame
     ? { width: frame.width, height: frame.height, data: placeInFrame(pixelsIn, info.width, info.height, frame) }

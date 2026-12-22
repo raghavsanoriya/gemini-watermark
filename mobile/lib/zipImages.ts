@@ -1,13 +1,14 @@
-import { Unzip, UnzipInflate } from 'fflate';
+import { Unzip, UnzipInflate, UnzipPassThrough } from 'fflate';
 import type { UnzipFile } from 'fflate';
 
 /**
  * Pulls the pictures out of a ZIP archive, fed to it in chunks so the archive itself is never held in
  * memory whole. Kept free of Expo and React Native imports, so it can be exercised directly in Node.
  *
- * The archive is untrusted: entry paths are only used for display (never as a file path), and the
- * number of pictures, each picture's size and the total size are capped. The sizes are counted on the
- * bytes actually inflated, since the sizes an archive declares can lie.
+ * The archive is untrusted: entry paths are only used for display (never as a file path), and each
+ * picture's size is capped, because one picture is held in memory at a time. The size is counted on
+ * the bytes actually inflated, since the size an archive declares can lie. The number of pictures and
+ * their total size are not capped.
  */
 
 export const ZIP_IMAGE_TYPES: Record<string, string> = {
@@ -20,12 +21,8 @@ export const ZIP_IMAGE_TYPES: Record<string, string> = {
 };
 
 export type ZipLimits = {
-  /** Pictures taken from the archive; later ones are counted as skipped. */
-  maxImages: number;
   /** Inflated size of one picture. */
   maxEntryBytes: number;
-  /** Inflated size of all pictures together. */
-  maxTotalBytes: number;
 };
 
 export type ZipImage = {
@@ -39,9 +36,7 @@ export type ZipImage = {
 };
 
 export type ZipSkips = {
-  /** Pictures past `maxImages`. */
-  overLimit: number;
-  /** Pictures over `maxEntryBytes`, or that would pass `maxTotalBytes`. */
+  /** Pictures over `maxEntryBytes`. */
   tooLarge: number;
   /** Pictures that could not be inflated (damaged, or an unsupported compression method). */
   unreadable: number;
@@ -72,25 +67,43 @@ export function pictureEntry(path: string): { name: string; extension: string; m
  */
 export function createZipImageReader(limits: ZipLimits) {
   const ready: ZipImage[] = [];
-  const skips: ZipSkips = { overLimit: 0, tooLarge: 0, unreadable: 0 };
+  const skips: ZipSkips = { tooLarge: 0, unreadable: 0 };
   let taken = 0;
-  let totalBytes = 0;
   let entries = 0;
 
   const unzip = new Unzip();
   unzip.register(UnzipInflate);
+
+  /**
+   * Passes over an entry without inflating or keeping it. An entry that is never started would be
+   * held in memory whole by fflate, so a skipped one is started with a decoder that drops its bytes.
+   */
+  const discard = (file: UnzipFile) => {
+    class Discard {
+      static compression = file.compression;
+      ondata = () => {};
+      push() {}
+    }
+    unzip.register(Discard);
+    file.ondata = () => {};
+    file.start();
+    // The decoder is looked up when an entry starts, so the real ones go back for the next entry.
+    unzip.register(UnzipInflate);
+    unzip.register(UnzipPassThrough);
+  };
+
   unzip.onfile = (file: UnzipFile) => {
     entries += 1;
     const picture = pictureEntry(file.name);
     // Anything that is not a picture is never inflated at all.
-    if (!picture) return;
-    if (taken >= limits.maxImages) {
-      skips.overLimit += 1;
+    if (!picture) {
+      discard(file);
       return;
     }
     // A declared size over the cap is refused before inflating; the real count below catches liars.
     if ((file.originalSize ?? 0) > limits.maxEntryBytes) {
       skips.tooLarge += 1;
+      discard(file);
       return;
     }
     const chunks: Uint8Array[] = [];
@@ -104,7 +117,7 @@ export function createZipImageReader(limits: ZipLimits) {
         return;
       }
       entryBytes += data.length;
-      if (entryBytes > limits.maxEntryBytes || totalBytes + entryBytes > limits.maxTotalBytes) {
+      if (entryBytes > limits.maxEntryBytes) {
         stopped = true;
         skips.tooLarge += 1;
         chunks.length = 0;
@@ -118,7 +131,6 @@ export function createZipImageReader(limits: ZipLimits) {
         skips.unreadable += 1;
         return;
       }
-      totalBytes += entryBytes;
       const bytes = new Uint8Array(entryBytes);
       let offset = 0;
       for (const chunk of chunks) {
@@ -132,8 +144,9 @@ export function createZipImageReader(limits: ZipLimits) {
       file.start();
     } catch {
       // An entry compressed with a method this reader does not know.
+      if (!stopped) skips.unreadable += 1;
       stopped = true;
-      skips.unreadable += 1;
+      discard(file);
     }
   };
 

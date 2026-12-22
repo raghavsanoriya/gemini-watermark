@@ -6,11 +6,11 @@ export const metadata: Metadata = {
   description: 'What the GemClean website and Android app do with your pictures: cleaned in memory, never stored.',
 };
 
-const UPDATED = '12 December 2026';
+const UPDATED = '22 December 2026';
 
 /**
  * The privacy policy for the website and the Android app, also the policy URL for the Play listing.
- * Keep it true to the code: src/server (cleaning, rate limit, logging) and mobile/App.tsx (uploads).
+ * Keep it true to the code: src/server (cleaning, optional rate limit, logging) and mobile/App.tsx (uploads).
  */
 export default function Privacy() {
   return (
@@ -25,14 +25,14 @@ export default function Privacy() {
         <h2>Pictures</h2>
         <ul>
           <li><strong>On the website</strong>, pictures are cleaned in your browser by default and never leave your device. If you choose server processing, only that picture is uploaded.</li>
-          <li><strong>In the Android app</strong>, each picture you choose is uploaded to the GemClean server to be cleaned. For a picture over 4 MB, only its bottom-right corner, where Gemini places its mark, is uploaded; the rest stays on your phone.</li>
+          <li><strong>In the Android app</strong>, each picture you choose is uploaded to the GemClean server to be cleaned. For a picture over 4 MB, usually only its bottom-right corner, where Gemini places its mark, is uploaded. If no mark is found there, or the corner is itself too large, the whole picture is uploaded, compressed or scaled down to fit.</li>
           <li>The server cleans the picture in memory and sends the result back in the same response. Pictures are never written to disk, stored, shared, or used to train anything.</li>
           <li>Cleaned pictures are saved only where you choose: your gallery, a folder you pick, or an app you share to.</li>
         </ul>
 
         <h2>Other data</h2>
         <ul>
-          <li><strong>Your IP address</strong> is held in the server&apos;s memory for up to 10 minutes to limit how many pictures one address can clean. It is not written to logs by GemClean.</li>
+          <li><strong>Your IP address</strong> is not stored or logged by GemClean. The hosting provider sees it, as described below.</li>
           <li><strong>Error reports</strong>: when the server hits an unexpected error it logs the error message, never the picture.</li>
           <li><strong>Hosting</strong>: the server runs on Vercel, which keeps standard request logs (such as time, address and response status) under <a href="https://vercel.com/legal/privacy-policy">its own privacy policy</a>.</li>
           <li><strong>Google Drive</strong> (website only, optional): if you open a file from Drive, Google&apos;s sign-in and picker handle that access, and the file is cleaned like any other.</li>
@@ -40,7 +40,7 @@ export default function Privacy() {
 
         <h2>Permissions in the Android app</h2>
         <ul>
-          <li><strong>Photos</strong>: to let you choose pictures, and to save cleaned pictures to your gallery when you ask.</li>
+          <li><strong>Photos</strong>: you choose pictures in Android&apos;s own photo picker, so the app sees only the ones you pick. On older Android versions it asks for storage access when you save to your gallery.</li>
           <li><strong>Files</strong>: only the ZIP files and folders you pick yourself.</li>
           <li><strong>Internet</strong>: to send pictures to the cleaning server.</li>
         </ul>

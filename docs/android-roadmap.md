@@ -34,7 +34,7 @@ The test marks are stamped with the engine's own alpha maps. Real Gemini downloa
 
 1. Build the APK from `main` and install it on the emulator. Clean the Phase 1 images as single files, as a batch, and from a ZIP, and save to the gallery and to a folder. Check every output.
 2. Remove the quality loss on large pictures. **Done:** a picture over 4 MB is sent as its bottom-right corner only (at least 768 px, `src/lib/upload-corner.ts`) with the full size and the corner's offset. The server cleans it in a full-size frame, so the mark is predicted at its real spot, and returns the corner; the app pastes it back with Skia. PNG and WebP are pasted into the file itself; JPEG and HEIC are first drawn upright into a lossless copy, so a camera rotation flag cannot misplace the corner. If the corner holds no mark, the whole picture is scanned as before (re-encoded or shrunk to fit), so a mark elsewhere is still found. Known limit: a large collage with a mark in the corner *and* elsewhere gets only the corner mark removed. Pictures over 24 MP are still shrunk.
-3. Make every failure clear. **Done (already in the app):** offline, timeout, rate-limited (with a countdown), no mark found, and "likely mark left: removing it would damage the picture" each have their own message, on single pictures and batch rows.
+3. Make every failure clear. **Done (already in the app):** offline, timeout, service busy, no mark found, and "likely mark left: removing it would damage the picture" each have their own message, on single pictures and batch rows.
 
 Output format: results are always saved as lossless PNG at full size, also for JPEG input, so cleaning never adds compression loss. (The original wording asked for the original format; a re-encoded JPEG would lose quality.)
 
