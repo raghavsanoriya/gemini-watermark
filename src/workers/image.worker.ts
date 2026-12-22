@@ -1,7 +1,7 @@
 /// <reference lib="webworker" />
 
 import { browserLamaSessionFactory } from '../lib/processors/lama-inpaint';
-import { cleanImageData } from '../lib/processors/pipeline';
+import { cleanImageData, isTraceVisible } from '../lib/processors/pipeline';
 import type { RepairQuality } from '../types/media';
 
 interface ImageWorkerRequest {
@@ -40,7 +40,7 @@ workerScope.onmessage = async (event: MessageEvent<ImageWorkerRequest>) => {
     });
     const output = result.imageData.data.buffer as ArrayBuffer;
     workerScope.postMessage(
-      { id, ok: true, width, height, buffer: output, meta: result.meta, lamaError },
+      { id, ok: true, width, height, buffer: output, meta: { ...result.meta, traceVisible: isTraceVisible(result.meta) }, lamaError },
       [output]
     );
   } catch (error) {

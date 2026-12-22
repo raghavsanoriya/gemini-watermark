@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { createWatermarkEngine } from '@pilio/gemini-watermark-remover';
 import { cleanImageData } from './pipeline';
-import { isGeminiPlacement, locateMarkAnywhereByTemplate, locateMarkByTemplate, removeMarkByTemplateSearch } from './template-search';
+import {
+  framedPictures,
+  isGeminiPlacement,
+  locateMarkAnywhereByTemplate,
+  locateMarkByTemplate,
+  locateMarkInFrames,
+  removeMarkByTemplateSearch,
+  traceLeft,
+} from './template-search';
 
 type TestMark = { size: number; marginRight: number; marginBottom: number; gain: number };
 
@@ -181,4 +189,124 @@ describe('corner template search', () => {
     expect(meta.markCount).toBe(2);
     expect(meta.positions).toHaveLength(2);
   }, 120_000);
+});
+
+/** A phone screenshot of a chat app: the picture sits in a flat page with a round button and an input bar under it. */
+async function chatScreenshot(mark: TestMark | undefined, page: number, button: number) {
+  const { image: picture } = await scene(mark, 640, 640);
+  const width = 720;
+  const height = 1500;
+  const left = 40;
+  const top = 200;
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const index = (y * width + x) * 4;
+      const inBar = y >= 1320 && y < 1420 && x >= 30 && x < width - 30;
+      const inButton = Math.hypot(x - (width - 90), y - 1370) < 34;
+      const value = inButton ? button : inBar ? Math.round((page * 3 + button) / 4) : page;
+      data.set([value, value, value, 255], index);
+    }
+  }
+  for (let y = 0; y < picture.height; y += 1) {
+    data.set(picture.data.subarray(y * picture.width * 4, (y + 1) * picture.width * 4), ((top + y) * width + left) * 4);
+  }
+  return { image: { width, height, data }, left, top };
+}
+
+describe('pictures inside a screenshot', () => {
+  const mark = { size: 48, marginRight: 32, marginBottom: 32, gain: 1 };
+
+  it.each([['light', 255, 31], ['dark', 19, 227]])('finds the mark in a %s chat screenshot, in the picture\'s own corner', async (_name, page, button) => {
+    const { image, left, top } = await chatScreenshot(mark, page, button);
+    expect(framedPictures(image)[0]).toEqual({ left, top, width: 640, height: 640 });
+    const match = await locateMarkInFrames(image);
+    expect(Math.abs(match!.position.x - (left + 640 - 32 - 48))).toBeLessThanOrEqual(1);
+    expect(Math.abs(match!.position.y - (top + 640 - 32 - 48))).toBeLessThanOrEqual(1);
+  }, 60_000);
+
+  // The round button above the navigation bar used to be taken for a faint mark and repainted.
+  it.each([['light', 255, 31], ['dark', 19, 227]])('leaves an unmarked %s chat screenshot untouched', async (_name, page, button) => {
+    const { image } = await chatScreenshot(undefined, page, button);
+    const before = new Uint8ClampedArray(image.data);
+    const result = await cleanImageData(image);
+    expect(result.meta.applied).toBe(false);
+    expect(Buffer.compare(Buffer.from(result.imageData.data), Buffer.from(before))).toBe(0);
+  }, 60_000);
+});
+
+describe('a mark on a dark picture', () => {
+  // The engine refuses any result that is nearly black, which on a black picture is the right one:
+  // the mark was found, left in place and reported as missing.
+  it('is removed even though the picture under it is nearly black', async () => {
+    const size = 48;
+    const width = 1024;
+    const data = new Uint8ClampedArray(width * width * 4);
+    for (let index = 0; index < width * width; index += 1) {
+      const value = 3 + ((index * 7 + Math.floor(index / width) * 3) % 4);
+      data.set([value, value, value + 2, 255], index * 4);
+    }
+    const clean = new Uint8ClampedArray(data);
+    const alpha = await (await createWatermarkEngine()).getAlphaMap(size);
+    const origin = width - 32 - size;
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const a = alpha[y * size + x];
+        const index = ((origin + y) * width + origin + x) * 4;
+        for (let channel = 0; channel < 3; channel += 1) data[index + channel] = Math.round(a * 255 + (1 - a) * data[index + channel]);
+      }
+    }
+    const result = await removeMarkByTemplateSearch({ width, height: width, data });
+    expect(result?.meta.applied).toBe(true);
+    let maxError = 0;
+    for (let y = origin; y < origin + size; y += 1) {
+      for (let x = origin; x < origin + size; x += 1) {
+        const index = (y * width + x) * 4;
+        maxError = Math.max(maxError, Math.abs(result!.imageData.data[index] - clean[index]));
+      }
+    }
+    expect(maxError).toBeLessThan(8);
+  }, 60_000);
+});
+
+describe('what is not a Gemini mark', () => {
+  // Gemini's mark is see-through white, so the picture always shows through it a little.
+  it('leaves a solid drawn star alone, even where the mark would be', async () => {
+    const { image } = await scene(undefined, 1024, 1024);
+    const alpha = await (await createWatermarkEngine()).getAlphaMap(48);
+    for (let y = 0; y < 48; y += 1) {
+      for (let x = 0; x < 48; x += 1) {
+        if (alpha[y * 48 + x] < 0.15) continue;
+        image.data.set([255, 255, 255, 255], ((944 + y) * 1024 + 944 + x) * 4);
+      }
+    }
+    expect(await locateMarkByTemplate(image)).toBeNull();
+  }, 60_000);
+
+  it('measures how much of a mark is left', async () => {
+    const position = { x: 1024 - 32 - 48, y: 1024 - 32 - 48, width: 48, height: 48 };
+    const { image, clean } = await scene({ size: 48, marginRight: 32, marginBottom: 32, gain: 1 }, 1024, 1024);
+    const { image: half } = await scene({ size: 48, marginRight: 32, marginBottom: 32, gain: 0.5 }, 1024, 1024);
+    expect(await traceLeft(image, { ...image, data: clean }, position)).toBe(0);
+    expect(await traceLeft(image, half, position)).toBeCloseTo(0.5, 1);
+  });
+});
+
+describe('limits on one clean', () => {
+  it('stops when the caller has gone', async () => {
+    const { image } = await scene(undefined, 640, 640);
+    const gone = new AbortController();
+    gone.abort();
+    await expect(cleanImageData(image, { signal: gone.signal })).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('still removes the first mark when the time for more searches is used up', async () => {
+    const { image } = await scene([
+      { size: 48, marginRight: 40, marginBottom: 40, gain: 0.75 },
+      { size: 48, marginRight: 128, marginBottom: 40, gain: 0.75 },
+    ], 1024, 1024);
+    const result = await cleanImageData(image, { budgetMs: 1 });
+    expect(result.meta.applied).toBe(true);
+    expect((result.meta as typeof result.meta & { markCount?: number }).markCount).toBe(1);
+  }, 60_000);
 });

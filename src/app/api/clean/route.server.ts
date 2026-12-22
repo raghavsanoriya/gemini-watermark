@@ -21,7 +21,7 @@ export const POST = handle(async (request: Request) => {
   }
   // A picture over the upload limit arrives as just its marked corner, with the frame it sits in.
   const { file, frame } = await readUpload(request, serverConfig.maxUploadBytes);
-  const outcome = await cleanInTurn(() => cleanUploadedImage(file, frame), request.signal);
+  const outcome = await cleanInTurn(() => cleanUploadedImage(file, frame, request.signal), request.signal);
   if (!outcome.png) {
     return Response.json({ applied: false, repairMode: outcome.repairMode, message: outcome.message });
   }
@@ -31,6 +31,7 @@ export const POST = handle(async (request: Request) => {
       'Cache-Control': 'no-store',
       'X-GemClean-Repair-Mode': outcome.repairMode ?? 'reverse-alpha',
       'X-GemClean-Mark-Count': String(outcome.markCount),
+      ...(outcome.trace ? { 'X-GemClean-Trace': '1' } : {}),
       // Diagnostic flag only: the error text (which can name server paths) stays in the server log.
       ...(outcome.miganError ? { 'X-GemClean-Migan-Error': 'unavailable' } : {}),
     },

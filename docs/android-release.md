@@ -9,6 +9,7 @@ Everything needed to ship a Play Store release. Steps marked **(you)** need the 
    `REMOVAL_API_URL=https://gemini-watermark-gamma.vercel.app/api/clean/ npm run test:removal`
    (pictures over 4 MB go through the corner upload).
 3. Build and install the APK on the emulator, then clean a picture under 4 MB, one over 4 MB, a batch and a ZIP, and save to the gallery and to a folder.
+   Press Back on each screen: it should stop a scan, ask before an unsaved result is lost, and leave the app only from the start screen.
 
 ## Builds
 

@@ -1,5 +1,5 @@
 import sharp, { type Metadata } from 'sharp';
-import { cleanImageData } from '@/lib/processors/pipeline';
+import { cleanImageData, isTraceVisible } from '@/lib/processors/pipeline';
 import { markCorner } from '@/lib/upload-corner';
 import { serverConfig } from './config';
 import { HttpError } from './http';
@@ -40,9 +40,17 @@ function checkFrame(frame: UploadFrame, cornerWidth: number, cornerHeight: numbe
   }
 }
 
+/**
+ * After this long, no further slow search is started, so an awkward picture still gets its answer
+ * inside the function's 60 s and the app's 65 s. Hosted CPUs take about twice as long as a desktop.
+ */
+const CLEAN_BUDGET_MS = 20_000;
+
 export interface CleanOutcome {
   applied: boolean;
   markCount: number;
+  /** Part of the mark may still show in the result. */
+  trace: boolean;
   repairMode: string | null;
   message: string | null;
   /** Cleaned PNG; null when no mark was removed. */
@@ -85,8 +93,9 @@ function cutFromFrame(data: Uint8ClampedArray, frame: UploadFrame, cornerWidth: 
 /**
  * Cleans one uploaded image entirely in memory. Nothing is written to disk. With a `frame`, the
  * upload is a corner of a larger picture: it is cleaned in place and only the corner comes back.
+ * An aborted `signal` stops the work at its next stage.
  */
-export async function cleanUploadedImage(file: File, frame: UploadFrame | null = null): Promise<CleanOutcome> {
+export async function cleanUploadedImage(file: File, frame: UploadFrame | null = null, signal?: AbortSignal): Promise<CleanOutcome> {
   if (!ACCEPTED_TYPES.has(file.type)) throw new HttpError(415, 'Server processing accepts PNG, JPG, and WEBP images.');
   if (file.size <= 0) throw new HttpError(400, 'The uploaded file is empty.');
   if (file.size > serverConfig.maxUploadBytes) {
@@ -131,6 +140,8 @@ export async function cleanUploadedImage(file: File, frame: UploadFrame | null =
     input,
     {
       miganSessionFactory: nodeMiganSessionFactory,
+      signal,
+      budgetMs: CLEAN_BUDGET_MS,
       onMiganError: (error) => {
         miganError = error instanceof Error ? error.message : String(error);
         console.error('[gemclean] MI-GAN repair failed', error);
@@ -142,6 +153,7 @@ export async function cleanUploadedImage(file: File, frame: UploadFrame | null =
     return {
       applied: false,
       markCount: 0,
+      trace: false,
       repairMode: meta.repairMode ?? null,
       message: meta.qualityWarning ?? 'No supported Gemini mark was detected. The original was left unchanged.',
       png: null,
@@ -157,6 +169,7 @@ export async function cleanUploadedImage(file: File, frame: UploadFrame | null =
     markCount: typeof (meta as typeof meta & { markCount?: number }).markCount === 'number'
       ? (meta as typeof meta & { markCount: number }).markCount
       : 1,
+    trace: isTraceVisible(meta),
     repairMode: meta.repairMode ?? 'reverse-alpha',
     message: null,
     png,

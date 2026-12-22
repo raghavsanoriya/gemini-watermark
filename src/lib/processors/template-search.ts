@@ -27,13 +27,13 @@ const MIN_SIZE = 16;
 const HALF_RES_MIN_SIZE = 40;
 /**
  * Small sparkle-like shapes are common (UI glyphs, texture), so marks below this size are only
- * accepted where Gemini puts them. Gemini's right and bottom margins are 0.67x or ~1.85x the mark
- * size, and resizing keeps those ratios. Phone screenshots keep the right edge but may crop or pad
+ * accepted where Gemini puts them. Gemini's right and bottom margins are 0.67x to 2.67x the mark
+ * size (32px beside a 48px mark, 96px beside a 36px one), and resizing keeps those ratios. Phone screenshots keep the right edge but may crop or pad
  * the bottom, so only the right margin has a lower bound.
  */
 const PLACEMENT_CHECK_BELOW = 32;
 const MIN_RIGHT_MARGIN_RATIO = 0.5;
-const MAX_MARGIN_RATIO = 2.4;
+const MAX_MARGIN_RATIO = 2.8;
 
 /** True when a mark at `position` sits where Gemini places its sparkle. */
 export function isGeminiPlacement(width: number, height: number, position: Position): boolean {
@@ -44,10 +44,23 @@ export function isGeminiPlacement(width: number, height: number, position: Posit
     && bottom >= 0
     && bottom <= position.width * MAX_MARGIN_RATIO;
 }
+
+/** `isGeminiPlacement` with margins that match each other as well, as in any picture that was not cropped. */
+function isGeminiSpot(width: number, height: number, position: Position): boolean {
+  const right = width - position.x - position.width;
+  const bottom = height - position.y - position.height;
+  return isGeminiPlacement(width, height, position) && Math.abs(right - bottom) <= position.width * 0.25;
+}
 const MAX_SIZE = 112;
 const ANYWHERE_COARSE_SCALE = 4;
 const ANYWHERE_SIZE_STEP = 8;
 const ANYWHERE_TOP_CANDIDATES = 24;
+/**
+ * A match far from any corner has no placement to back it up, so its shape must be near-perfect.
+ * Measured on 273 pictures: real marks found only by this search score 0.91-0.99, while letters,
+ * icons and texture on unmarked pages reach 0.83.
+ */
+const ANYWHERE_MIN_SCORE = 0.85;
 
 interface Position { x: number; y: number; width: number; height: number }
 
@@ -55,8 +68,8 @@ export interface TemplateMatch {
   position: Position;
   score: number;
   edgeScore: number;
-  /** Set for a faint match: the alpha map its evidence held with, removed at full strength. */
-  alphaMap?: Float32Array;
+  /** In a picture's own bottom-right corner, with the even margins Gemini leaves. */
+  atGeminiSpot?: boolean;
 }
 
 interface CoarseMatch {
@@ -273,49 +286,37 @@ export async function locateMarkAnywhereByTemplate(image: PixelImageData): Promi
         [localY - 6, localY + 6],
         table,
       );
-      if (hit.score < MIN_MATCH_SCORE) continue;
+      if (hit.score < ANYWHERE_MIN_SCORE) continue;
       const position = { x: left + hit.x, y: top + hit.y, width: size, height: size };
       const edges = edgeScore(image, await engine.getAlphaMap(size), position);
-      if (edges < MIN_EDGE_SCORE) continue;
+      if (edges < MIN_EDGE_SCORE || isBrighterThanMark(image, await engine.getAlphaMap(size), position)) continue;
       if (!best || hit.score > best.score) best = { position, score: hit.score, edgeScore: edges };
     }
   }
   return best;
 }
 
-/** The bottom-right corner of a picture as luminance planes, shared by the corner searches. */
-interface Corner {
-  image: PixelImageData;
-  engine: WatermarkEngine;
-  region: number;
-  left: number;
-  top: number;
-  full: Float32Array;
-  fullTable: ReturnType<typeof integrals>;
-  half: { plane: Float32Array; width: number; height: number };
-  halfTable: ReturnType<typeof integrals>;
-}
-
 /** Finds the best sparkle match in the bottom-right corner, or null when none is convincing. */
 export async function locateMarkByTemplate(image: PixelImageData): Promise<TemplateMatch | null> {
+  const corner = await searchCorner(image);
+  return corner?.drawn ? null : corner?.match ?? null;
+}
+
+/**
+ * The corner search with its reason: `drawn` marks a sparkle that is part of the picture, being
+ * brighter than Gemini's mark can be. The engine would spend half a minute trying to remove it.
+ */
+export async function searchCorner(image: PixelImageData): Promise<{ match: TemplateMatch; drawn: boolean } | null> {
   const engine = await getEngine();
   const region = Math.min(320, Math.floor(Math.min(image.width, image.height) * 0.3));
   if (region < MIN_SIZE + 8) return null;
   const left = image.width - region;
   const top = image.height - region;
   const full = luminancePlane(image, left, top, region, region);
+  const fullTable = integrals(full, region, region);
   const half = downsample2(full, region, region);
-  const corner: Corner = {
-    image, engine, region, left, top, full,
-    fullTable: integrals(full, region, region),
-    half,
-    halfTable: integrals(half.plane, half.width, half.height),
-  };
-  return (await clearCornerMatch(corner)) ?? await faintCornerMatch(corner);
-}
+  const halfTable = integrals(half.plane, half.width, half.height);
 
-/** A match that clears the shape and outline bars anywhere in the corner. */
-async function clearCornerMatch({ image, engine, region, left, top, full, fullTable, half, halfTable }: Corner): Promise<TemplateMatch | null> {
   // Coarse pass: small sizes at full resolution, larger ones at half resolution.
   let coarse = { size: 0, x: 0, y: 0, score: -1 };
   // The region is anchored to the bottom-right corner, so its own size stands in for the image's.
@@ -345,143 +346,10 @@ async function clearCornerMatch({ image, engine, region, left, top, full, fullTa
   const position = { x: left + fine.x, y: top + fine.y, width: fine.size, height: fine.size };
   const edges = edgeScore(image, await engine.getAlphaMap(fine.size), position);
   if (edges < MIN_EDGE_SCORE) return null;
-  return { position, score: fine.score, edgeScore: edges };
-}
-
-/**
- * Margin over mark size at Gemini's own spots: 32/48 and 64/96, 73/48, 89/48, 96/48 and 192/96,
- * and 96/36. Resizing a picture keeps these ratios; cropping does not.
- */
-const KNOWN_MARGIN_RATIOS = [2 / 3, 73 / 48, 89 / 48, 2, 8 / 3];
-/** Half of Gemini's smallest mark. Below this a faint match has too few pixels to weigh. */
-const FAINT_MIN_SIZE = 24;
-/** One candidate is weighed per band: shrunk 48px marks, 36-48px marks and shrunk 96px ones, large marks. */
-const FAINT_SIZE_BANDS: Array<[number, number]> = [[FAINT_MIN_SIZE, HALF_RES_MIN_SIZE - 1], [HALF_RES_MIN_SIZE, 63], [64, MAX_SIZE]];
-
-/**
- * True when both margins are the same known multiple of the mark size, i.e. the mark sits where
- * Gemini put it in a picture that was at most resized. `sizeSlack` widens the fit for a coarse
- * pass that tests only every few sizes.
- */
-function fitsKnownPlacement(right: number, bottom: number, size: number, sizeSlack = 0): boolean {
-  return KNOWN_MARGIN_RATIOS.some((ratio) => {
-    const tolerance = size * 0.1 + 2 + sizeSlack * (ratio + 0.5);
-    return Math.abs(right - ratio * size) <= tolerance && Math.abs(bottom - ratio * size) <= tolerance;
-  });
-}
-
-/**
- * Second chance for a mark the bars above turn down: texture, a gradient or JPEG softening pulls
- * the raw shape score of a clearly visible mark under them. Nothing is loosened without other
- * evidence. Only spots at Gemini's own margins are considered, one candidate per size band, and a
- * candidate counts only with the faint-mark evidence `hasMarkEvidence` uses: its edges brighten
- * along the sparkle, and an exact removal at full strength cancels them. The same test one mark
- * width away, on the picture alone, must fail, so a texture that passes everywhere proves nothing.
- */
-async function faintCornerMatch({ image, engine, region, left, top, full, fullTable, half, halfTable }: Corner): Promise<TemplateMatch | null> {
-  const bandOf = (size: number) => FAINT_SIZE_BANDS.findIndex(([from, to]) => size >= from && size <= to);
-  const coarse = FAINT_SIZE_BANDS.map(() => ({ size: 0, x: 0, y: 0, score: -1 }));
-  const keep = (size: number, x: number, y: number, score: number) => {
-    const band = bandOf(size);
-    if (band >= 0 && score > coarse[band].score) coarse[band] = { size, x, y, score };
+  return {
+    match: { position, score: fine.score, edgeScore: edges, atGeminiSpot: isGeminiSpot(image.width, image.height, position) },
+    drawn: isBrighterThanMark(image, await engine.getAlphaMap(fine.size), position),
   };
-  for (let size = FAINT_MIN_SIZE; size < HALF_RES_MIN_SIZE; size += 3) {
-    const hit = bestPosition(full, region, region, await engine.getAlphaMap(size), size, [0, region], [0, region], fullTable,
-      (x, y) => fitsKnownPlacement(region - x - size, region - y - size, size, 2));
-    keep(size, hit.x, hit.y, hit.score);
-  }
-  for (let size = HALF_RES_MIN_SIZE; size <= MAX_SIZE; size += 4) {
-    const halfSize = Math.floor(size / 2);
-    const template = downsampleTemplate(await engine.getAlphaMap(size), size).subarray(0, halfSize * halfSize);
-    const hit = bestPosition(half.plane, half.width, half.height, template, halfSize, [0, half.width], [0, half.height], halfTable,
-      (x, y) => fitsKnownPlacement(region - x * 2 - size, region - y * 2 - size, size, 3));
-    keep(size, hit.x * 2, hit.y * 2, hit.score);
-  }
-
-  let best: (TemplateMatch & { agreement: number }) | null = null;
-  for (const candidate of coarse) {
-    if (candidate.score <= 0) continue;
-    let fine = { size: candidate.size, x: candidate.x, y: candidate.y, score: -1 };
-    for (let size = Math.max(FAINT_MIN_SIZE, candidate.size - 3); size <= Math.min(MAX_SIZE, candidate.size + 3); size += 1) {
-      const hit = bestPosition(full, region, region, await engine.getAlphaMap(size), size,
-        [candidate.x - 4, candidate.x + 4], [candidate.y - 4, candidate.y + 4], fullTable,
-        (x, y) => fitsKnownPlacement(region - x - size, region - y - size, size));
-      if (hit.score > fine.score) fine = { size, x: hit.x, y: hit.y, score: hit.score };
-    }
-    if (fine.score <= 0) continue;
-    const position = { x: left + fine.x, y: top + fine.y, width: fine.size, height: fine.size };
-    // The older map and the newer, lower-opacity one: the solve that cancels the edges best wins.
-    let fit: { alpha: Float32Array; residual: number } | null = null;
-    for (const alpha of [await engine.getAlphaMap(fine.size), await newerAlphaMap(fine.size)]) {
-      const residual = faintMarkResidual(image, alpha, position, shapeScore(image, alpha, position));
-      if (residual !== null && (!fit || Math.abs(residual) < Math.abs(fit.residual))) fit = { alpha, residual };
-    }
-    if (!fit || !standsOutFromSurroundings(image, fit.alpha, position)) continue;
-    // On a near-white corner light texture can pass the scale-free tests; a mark too weak to see is left alone.
-    if (gradientAgreement(image, fit.alpha, position).levels < GAIN_RESIDUAL_LEVELS) continue;
-    const agreement = signedGradientResidual(image, fit.alpha, position);
-    if (!best || agreement > best.agreement) {
-      best = { position, score: shapeScore(image, fit.alpha, position), edgeScore: edgeScore(image, fit.alpha, position), alphaMap: fit.alpha, agreement };
-    }
-  }
-  return best ? { position: best.position, score: best.score, edgeScore: best.edgeScore, alphaMap: best.alphaMap } : null;
-}
-
-/**
- * The picture one mark width to the left, above and diagonally (and to the right and below where
- * it fits) must not show the sparkle's edges as well: there is no mark there, so agreement at the
- * faint-mark bar would come from the picture's own texture.
- */
-function standsOutFromSurroundings(image: PixelImageData, alpha: Float32Array, position: Position): boolean {
-  const size = position.width;
-  let checked = 0;
-  for (const [dx, dy] of [[-size, 0], [0, -size], [-size, -size], [size, 0], [0, size]]) {
-    const decoy = { ...position, x: position.x + dx, y: position.y + dy };
-    if (decoy.x < 0 || decoy.y < 0 || decoy.x + size > image.width || decoy.y + size > image.height) continue;
-    if (signedGradientResidual(image, alpha, decoy) >= FAINT_MARK_GRADIENT) return false;
-    checked += 1;
-  }
-  return checked >= 2;
-}
-
-/** Bilinear resize of a square alpha map, corner-aligned like the engine's own interpolation. */
-function resizeAlphaMap(source: Float32Array, from: number, to: number): Float32Array {
-  const out = new Float32Array(to * to);
-  const step = (from - 1) / Math.max(1, to - 1);
-  for (let y = 0; y < to; y += 1) {
-    const y0 = Math.floor(y * step);
-    const y1 = Math.min(from - 1, y0 + 1);
-    const fy = y * step - y0;
-    for (let x = 0; x < to; x += 1) {
-      const x0 = Math.floor(x * step);
-      const x1 = Math.min(from - 1, x0 + 1);
-      const fx = x * step - x0;
-      const upper = source[y0 * from + x0] + (source[y0 * from + x1] - source[y0 * from + x0]) * fx;
-      const lower = source[y1 * from + x0] + (source[y1 * from + x1] - source[y1 * from + x0]) * fx;
-      out[y * to + x] = upper + (lower - upper) * fy;
-    }
-  }
-  return out;
-}
-
-const newerAlphaMaps = new Map<number, Float32Array>();
-
-/**
- * The newer Gemini mark at any size: the same sparkle at about two thirds of the older opacity.
- * The engine ships it at 96px and 36px; other sizes are resized from the 96px map.
- */
-async function newerAlphaMap(size: number): Promise<Float32Array> {
-  let alpha = newerAlphaMaps.get(size);
-  if (!alpha) {
-    const engine = await getEngine();
-    if (size === 36) alpha = await engine.getAlphaMap('36-v2' as unknown as number);
-    else {
-      const source = await engine.getAlphaMap('96-20260520' as unknown as number);
-      alpha = size === 96 ? source : resizeAlphaMap(source, 96, size);
-    }
-    newerAlphaMaps.set(size, alpha);
-  }
-  return alpha;
 }
 
 /** Colour difference per channel that still counts as the same flat bar (JPEG noise is a few levels). */
@@ -524,6 +392,88 @@ export async function locateMarkAboveBar(image: PixelImageData): Promise<Templat
   return locateMarkByTemplate({ width: image.width, height: bottom, data: image.data.subarray(0, bottom * image.width * 4) });
 }
 
+/** Shorter bands are toolbars, text lines and buttons, not a picture. */
+const MIN_FRAME_SIDE = 200;
+/** A screenshot shows one picture, sometimes a few; only the tallest bands are searched. */
+const MAX_FRAMES = 3;
+/** Frame edges are found by colour, so tiny look-alikes at a slightly wrong edge are not trusted. */
+const FRAME_MIN_MARK = 24;
+const FRAME_MIN_SCORE = 0.7;
+
+interface Frame { left: number; top: number; width: number; height: number }
+
+/**
+ * Pictures shown inside a screenshot, such as a chat app with buttons and text under the picture.
+ * Rows of one flat colour across the whole width separate the picture from what is above and below
+ * it, and columns of that same colour are its side margins. Tallest first; empty when the image has
+ * no such rows.
+ */
+export function framedPictures(image: PixelImageData): Frame[] {
+  const { width, height, data } = image;
+  const near = (a: number, b: number) => {
+    for (let channel = 0; channel < 3; channel += 1) if (Math.abs(data[a + channel] - data[b + channel]) > BAR_TOLERANCE) return false;
+    return true;
+  };
+  const flatRow = (y: number) => {
+    const start = y * width * 4;
+    for (let x = 2; x < width; x += 2) if (!near(start + x * 4, start)) return false;
+    return true;
+  };
+  const bands: Array<{ top: number; bottom: number }> = [];
+  let top = -1;
+  for (let y = 0; y <= height; y += 1) {
+    if (y < height && !flatRow(y)) {
+      if (top < 0) top = y;
+    } else if (top >= 0) {
+      if (y - top >= MIN_FRAME_SIDE && y - top < height) bands.push({ top, bottom: y });
+      top = -1;
+    }
+  }
+  bands.sort((a, b) => (b.bottom - b.top) - (a.bottom - a.top));
+
+  const frames: Frame[] = [];
+  for (const band of bands.slice(0, MAX_FRAMES)) {
+    // The flat row next to the band gives the colour behind the picture.
+    const behind = (band.top > 0 ? band.top - 1 : band.bottom) * width * 4;
+    const marginColumn = (x: number) => {
+      let same = 0;
+      let seen = 0;
+      for (let y = band.top; y < band.bottom; y += 4) {
+        if (near((y * width + x) * 4, behind)) same += 1;
+        seen += 1;
+      }
+      return same / seen > 0.97;
+    };
+    let left = 0;
+    let right = width;
+    while (right > 0 && marginColumn(right - 1)) right -= 1;
+    while (left < right && marginColumn(left)) left += 1;
+    if (right - left >= MIN_FRAME_SIDE) frames.push({ left, top: band.top, width: right - left, height: band.bottom - band.top });
+  }
+  return frames;
+}
+
+/**
+ * The corner search inside each picture a screenshot shows. The mark must sit where Gemini puts it
+ * in that picture, which is what tells it from the app's own icons. Null without a convincing match.
+ */
+export async function locateMarkInFrames(image: PixelImageData): Promise<TemplateMatch | null> {
+  let best: TemplateMatch | null = null;
+  for (const frame of framedPictures(image)) {
+    const data = new Uint8ClampedArray(frame.width * frame.height * 4);
+    for (let y = 0; y < frame.height; y += 1) {
+      const from = ((frame.top + y) * image.width + frame.left) * 4;
+      data.set(image.data.subarray(from, from + frame.width * 4), y * frame.width * 4);
+    }
+    const match = await locateMarkByTemplate({ width: frame.width, height: frame.height, data });
+    if (!match || match.score < FRAME_MIN_SCORE || match.position.width < FRAME_MIN_MARK) continue;
+    if (!isGeminiPlacement(frame.width, frame.height, match.position)) continue;
+    if (best && best.score >= match.score) continue;
+    best = { ...match, position: { ...match.position, x: match.position.x + frame.left, y: match.position.y + frame.top } };
+  }
+  return best;
+}
+
 function gradientMagnitude(plane: Float32Array, size: number): Float32Array {
   const out = new Float32Array(size * size);
   for (let y = 1; y < size - 1; y += 1) {
@@ -563,6 +513,7 @@ export async function hasMarkEvidence(image: PixelImageData, position: Position,
     || position.x + position.width > image.width || position.y + position.height > image.height) return true;
   const standard = await (await getEngine()).getAlphaMap(position.width);
   const alpha = await catalogAlphaMap(position.width, variant);
+  if (isBrighterThanMark(image, alpha, position)) return false;
   if (alpha !== standard && isOutlineVariant(variant)) {
     // The outline maps are thin strokes, which the bars below were not set for. A find that shows
     // the filled sparkle still counts as before; otherwise the outline must clear both bars with
@@ -605,17 +556,10 @@ const FAINT_MARK_CLEARED = 0.1;
  * agreement is near zero, and the removal paints a dark sparkle in.
  */
 function faintMarkEvidence(image: PixelImageData, alpha: Float32Array, position: Position, shape: number): boolean {
-  return faintMarkResidual(image, alpha, position, shape) !== null;
-}
-
-/** The signed edge agreement left by the exact removal when the faint-mark evidence holds, else null. */
-function faintMarkResidual(image: PixelImageData, alpha: Float32Array, position: Position, shape: number): number | null {
-  if (shape < 0.25 || signedGradientResidual(image, alpha, position) < FAINT_MARK_GRADIENT) return null;
+  if (shape < 0.25 || signedGradientResidual(image, alpha, position) < FAINT_MARK_GRADIENT) return false;
   const window = windowAround(image, position);
   const removed = removeRepeatedWatermarkLayers(window.image, alpha, window.position, { alphaGain: 1, maxPasses: 1 }) as { imageData: PixelImageData; passCount: number };
-  if (removed.passCount === 0) return null;
-  const residual = signedGradientResidual(removed.imageData, alpha, window.position);
-  return Math.abs(residual) <= FAINT_MARK_CLEARED ? residual : null;
+  return removed.passCount > 0 && Math.abs(signedGradientResidual(removed.imageData, alpha, window.position)) <= FAINT_MARK_CLEARED;
 }
 
 /** Shape correlation of the original with the calibrated sparkle at `position` (how well it explains the pixels). */
@@ -665,21 +609,71 @@ export async function removeMarkByTemplateSearch(image: PixelImageData): Promise
   return removeMarkAt(image, corner ?? await locateMarkAnywhereByTemplate(image));
 }
 
+/** The app's own solve is only trusted at Gemini's spot, at a match that leaves no doubt about shape and outline. */
+const SOLVE_MIN_SCORE = 0.85;
+const SOLVE_MIN_EDGE = 0.5;
+/** A channel this far under zero cannot have been the picture: the opacity or the place is wrong. */
+const SOLVE_CLIP_LEVELS = 14;
+/** Share of channels that may fall that far under zero; JPEG noise around the outline accounts for a few. */
+const SOLVE_MAX_CLIPPED = 0.04;
+
+/**
+ * Reverses the blend directly: `(pixel - 255 a) / (1 - a)`. The opacity is the one that leaves no
+ * sparkle edges, light or dark, before clamping; the result is refused when edges remain or when it
+ * would need colours darker than black.
+ */
+function solveExactly(image: PixelImageData, alpha: Float32Array, position: Position): { gain: number; imageData: PixelImageData } | null {
+  const size = position.width;
+  const at = (x: number, y: number) => ((position.y + y) * image.width + position.x + x) * 4;
+  const unblend = (value: number, opacity: number) => (value - 255 * opacity) / (1 - opacity);
+  // The strength of sparkle edges left at a gain, on unclamped luminance.
+  const leftover = (gain: number) => {
+    const plane = luminancePlane(image, position.x, position.y, size, size);
+    for (let i = 0; i < plane.length; i += 1) plane[i] = unblend(plane[i], Math.min(0.95, alpha[i] * gain));
+    return planeAgreement(plane, alpha, size).levels;
+  };
+  let best = { gain: 1, levels: Infinity };
+  for (let step = 40; step <= 115; step += 1) {
+    const levels = Math.abs(leftover(step / 100));
+    if (levels < best.levels) best = { gain: step / 100, levels };
+  }
+  if (best.levels > GAIN_RESIDUAL_LEVELS) return null;
+
+  const data = new Uint8ClampedArray(image.data);
+  let clipped = 0;
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const opacity = Math.min(0.95, alpha[y * size + x] * best.gain);
+      for (let channel = 0; channel < 3; channel += 1) {
+        const value = unblend(image.data[at(x, y) + channel], opacity);
+        if (value < -SOLVE_CLIP_LEVELS) clipped += 1;
+        data[at(x, y) + channel] = value;
+      }
+    }
+  }
+  if (clipped > size * size * 3 * SOLVE_MAX_CLIPPED) return null;
+  return { gain: best.gain, imageData: { width: image.width, height: image.height, data } };
+}
+
 /** Reverse-alpha removal at a located match with the best-fitting opacity. */
 export async function removeMarkAt(image: PixelImageData, match: TemplateMatch | null): Promise<ImageDataRemovalResult | null> {
   if (!match) return null;
-  const engine = await getEngine();
-  const alpha = match.alphaMap ?? await engine.getAlphaMap(match.position.width);
-  // A faint match was shown to clear at full strength with its own map, so only that solve is used.
-  const faint = !!match.alphaMap;
+  const alpha = await (await getEngine()).getAlphaMap(match.position.width);
 
   let best: { gain: number; residual: number; imageData: PixelImageData } | null = null;
-  for (let gain = faint ? 1 : 0.5; gain <= (faint ? 1 : 1.5001); gain += 0.05) {
+  let refused = false;
+  for (let gain = 0.5; gain <= 1.5001; gain += 0.05) {
     const pass = removeRepeatedWatermarkLayers(image, alpha, match.position, { alphaGain: gain, maxPasses: 1 }) as { imageData: PixelImageData; passCount: number };
-    // The solver hands the picture back unchanged when a gain would clip or flatten it.
-    if (faint && !pass.passCount) return null;
+    if (!pass.passCount) refused = true;
     const residual = Math.abs(shapeScore(pass.imageData, alpha, match.position));
     if (!best || residual < best.residual) best = { gain, residual, imageData: pass.imageData };
+  }
+  // The engine hands the picture back untouched when the result would be near black or flat, which
+  // is exactly right for a mark on a dark or plain picture.
+  const own = refused && match.atGeminiSpot && match.score >= SOLVE_MIN_SCORE && match.edgeScore >= SOLVE_MIN_EDGE ? solveExactly(image, alpha, match.position) : null;
+  if (own) {
+    const residual = Math.abs(shapeScore(own.imageData, alpha, match.position));
+    if (!best || best.residual > MAX_RESIDUAL_SCORE || residual < best.residual) best = { ...own, residual: Math.min(residual, MAX_RESIDUAL_SCORE) };
   }
   if (!best || best.residual > MAX_RESIDUAL_SCORE) return null;
 
@@ -690,7 +684,7 @@ export async function removeMarkAt(image: PixelImageData, match: TemplateMatch |
     position: match.position,
     config: null,
     detection: { adaptiveConfidence: match.score, originalSpatialScore: match.score, processedSpatialScore: best.residual },
-    source: faint ? 'gemclean-template-search+faint' : 'gemclean-template-search',
+    source: 'gemclean-template-search',
     decisionTier: 'template-search',
     alphaGain: Number(best.gain.toFixed(2)),
     passCount: 1,
@@ -714,8 +708,10 @@ export async function removeMarkAt(image: PixelImageData, match: TemplateMatch |
  * opacity, so a near-flat corner with a tiny leftover is not mistaken for a visible one.
  */
 function gradientAgreement(image: PixelImageData, alpha: Float32Array, position: Position): { correlation: number; levels: number } {
-  const size = position.width;
-  const plane = luminancePlane(image, position.x, position.y, size, size);
+  return planeAgreement(luminancePlane(image, position.x, position.y, position.width, position.width), alpha, position.width);
+}
+
+function planeAgreement(plane: Float32Array, alpha: Float32Array, size: number): { correlation: number; levels: number } {
   let dot = 0;
   let alphaNorm = 0;
   let planeNorm = 0;
@@ -733,6 +729,38 @@ function gradientAgreement(image: PixelImageData, alpha: Float32Array, position:
   }
   if (alphaNorm <= 0) return { correlation: 0, levels: 0 };
   return { correlation: planeNorm > 1e-6 ? dot / Math.sqrt(alphaNorm * planeNorm) : 0, levels: dot / alphaNorm };
+}
+
+/** Brightness, in levels at full opacity, a full-strength removal may leave; a real mark leaves about none. */
+const MAX_OVERSHOOT_LEVELS = 40;
+
+/**
+ * True when the shape at `position` is brighter than Gemini's see-through white mark can make it: a
+ * full-strength removal would still leave a clear light sparkle. That is a drawn star, not the mark.
+ */
+function isBrighterThanMark(image: PixelImageData, alpha: Float32Array, position: Position): boolean {
+  const data = new Uint8ClampedArray(position.width * position.height * 4);
+  for (let y = 0; y < position.height; y += 1) {
+    for (let x = 0; x < position.width; x += 1) {
+      const from = ((position.y + y) * image.width + position.x + x) * 4;
+      const to = (y * position.width + x) * 4;
+      const opacity = Math.min(0.95, alpha[y * position.width + x]);
+      for (let channel = 0; channel < 3; channel += 1) data[to + channel] = (image.data[from + channel] - 255 * opacity) / (1 - opacity);
+    }
+  }
+  const solved = { width: position.width, height: position.height, data };
+  return gradientAgreement(solved, alpha, { ...position, x: 0, y: 0 }).levels > MAX_OVERSHOOT_LEVELS;
+}
+
+/** How much of the mark's edge strength is still there after removal: 0 is none, 1 is all of it. */
+export async function traceLeft(original: PixelImageData, cleaned: PixelImageData, position: Position): Promise<number> {
+  if (position.width !== position.height || position.x < 0 || position.y < 0
+    || position.x + position.width > original.width || position.y + position.height > original.height) return 0;
+  const alpha = await (await getEngine()).getAlphaMap(position.width);
+  const before = gradientAgreement(original, alpha, position).levels;
+  const after = gradientAgreement(cleaned, alpha, position).levels;
+  // A trace under this many levels cannot be seen, whatever share of a faint mark it is.
+  return before > 0 && Math.abs(after) > GAIN_RESIDUAL_LEVELS ? after / before : 0;
 }
 
 /** Signed edge agreement with the sparkle: positive for a leftover mark, negative for a dark ghost. */

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentRef, RefObject } from 'react';
 import type { ReactNode } from 'react';
-import { ActivityIndicator, Alert, Image, Linking, Pressable, ScrollView, StyleSheet, Text, useColorScheme, useWindowDimensions, View } from 'react-native';
+import { ActivityIndicator, Alert, BackHandler, FlatList, Image, Linking, Platform, Pressable, StyleSheet, Text, useColorScheme, useWindowDimensions, View } from 'react-native';
 import type { StyleProp, ViewStyle } from 'react-native';
 import { fetch } from 'expo/fetch';
 import Feather from '@expo/vector-icons/Feather';
@@ -60,6 +60,17 @@ const ZIP_CHUNK_BYTES = 1024 * 1024;
 const ZIP_DOWNLOAD_OVER = 5;
 /** A ZIP without the 64-bit extension ends at 4 GB; a bigger batch continues in a second file. */
 const ZIP_PART_BYTES = 2 * 1024 * 1024 * 1024;
+/**
+ * Where the folder picker opens on Android: Documents, which any app may be given. Left alone, it
+ * can open on the top of the storage or on Downloads, and Android refuses both.
+ */
+const FIRST_FOLDER = Platform.OS === 'android'
+  ? 'content://com.android.externalstorage.documents/document/primary%3ADocuments'
+  : undefined;
+/** Cache folders the gallery picker, the file picker and the image tools copy pictures into and never empty. */
+const TOOL_CACHE_FOLDERS = ['ImagePicker', 'DocumentPicker', 'ImageManipulator'];
+/** An empty list keeps its identity between renders. */
+const NO_ITEMS: BatchItem[] = [];
 
 void SplashScreen.preventAutoHideAsync();
 
@@ -222,8 +233,8 @@ type BatchItem = {
   retry: boolean;
   /** Saved to the gallery. */
   saved: boolean;
-  /** Saved in a downloaded ZIP. */
-  zipped: boolean;
+  /** Saved somewhere other than the gallery: in a downloaded ZIP or a folder. */
+  kept: boolean;
 };
 
 /** `ready`: picked, not started. `stopped`: cancelled with pictures still queued. */
@@ -241,7 +252,7 @@ type Batch = {
 type Run = { controller: AbortController; reason: 'user' | 'timeout' | null };
 
 type CleanOutcome =
-  | { kind: 'cleaned'; image: LocalImage; markCount: number | null }
+  | { kind: 'cleaned'; image: LocalImage; markCount: number | null; trace: boolean }
   | { kind: 'nothing'; unsafe: boolean; viaCorner?: boolean };
 
 /** A Pressable with every state drawn: rest, pressed, focused (hardware keyboard, D-pad), disabled. */
@@ -454,6 +465,42 @@ function deleteFolderQuietly(uri: string) {
   }
 }
 
+/** Removes a cleaned picture this app wrote, with the folder made to hold it. */
+function deleteResultQuietly(uri: string) {
+  const holder = new File(uri).parentDirectory;
+  // Only ever a folder this app made: anything else would take other files with it.
+  if (holder.name.startsWith('gemclean-')) deleteFolderQuietly(holder.uri);
+  else deleteQuietly(uri);
+}
+
+/**
+ * Empties what earlier runs left in the app's cache: cleaned pictures, ZIP entries, and the copies
+ * the pickers make. Runs once at launch, before anything is picked, so nothing in use is touched.
+ */
+function clearLeftovers() {
+  try {
+    for (const entry of new Directory(Paths.cache).list()) {
+      if (entry.name.startsWith('gemclean-')) entry.delete();
+      else if (entry instanceof Directory && TOOL_CACHE_FOLDERS.includes(entry.name)) for (const copy of entry.list()) copy.delete();
+    }
+  } catch {
+    // Only space is at stake; the next launch tries again.
+  }
+}
+
+/** A picked folder's name as people know it: Android reports "primary:Documents" for Documents. */
+function folderLabel(folder: Directory): string {
+  let name = folder.name ?? '';
+  try {
+    name = decodeURIComponent(name);
+  } catch {
+    // Already plain text.
+  }
+  const last = name.split(/[:/]/).filter(Boolean).pop() ?? '';
+  // Storage volumes and some providers use an id (such as "primary" or "1A2B-3C4D") instead of a name.
+  return !last || last === 'primary' || /^[\dA-F-]+$/.test(last) ? 'the folder you chose' : last;
+}
+
 /** Frees a native image or manipulation context; one that is already released is fine. */
 function releaseQuietly(object: { release(): void } | null | undefined) {
   try {
@@ -516,7 +563,7 @@ function fromPickerAsset(asset: ImagePicker.ImagePickerAsset, index: number): Lo
 
 /** The name a cleaned copy is saved under: the original's name, marked as cleaned, as PNG. */
 function cleanedName(sourceName: string): string {
-  const stem = sourceName.replace(/\.[^.]+$/, '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').trim().slice(0, 80);
+  const stem = sourceName.replace(/\.[^.]+$/, '').replace(/-cleaned$/, '').replace(/[\\/:*?"<>|#%\u0000-\u001f]/g, '').trim().slice(0, 80);
   return `${stem || 'picture'}-cleaned.png`;
 }
 
@@ -858,11 +905,14 @@ async function cleanOnce(input: LocalImage, run: Run, current: () => boolean, on
       if (pasted.byteLength > MAX_OUTPUT_BYTES) throw new PlainError(tooLarge, false);
       full = pasted;
     }
-    const output = new File(Paths.cache, `gemclean-${Date.now()}-${Math.floor(Math.random() * 1e6)}.png`);
-    output.create({ overwrite: true, intermediates: true });
+    // A folder of its own lets the file carry the picture's name, which the gallery and shares show.
+    const holder = new Directory(Paths.cache, `gemclean-${Date.now()}-${Math.floor(Math.random() * 1e6)}`);
+    holder.create({ intermediates: true, idempotent: true });
+    const output = new File(holder, cleanedName(input.name));
+    output.create({ overwrite: true });
     await output.write(full);
     if (!current()) {
-      deleteQuietly(output.uri);
+      deleteResultQuietly(output.uri);
       return null;
     }
     // Only the server's own count is shown; a missing or unreadable header leaves the number out.
@@ -878,6 +928,7 @@ async function cleanOnce(input: LocalImage, run: Run, current: () => boolean, on
         height: corner ? corner.frameHeight : upload.height,
       },
       markCount: Number.isInteger(header) && header > 0 ? header : null,
+      trace: response.headers.get('x-gemclean-trace') === '1',
     };
   } finally {
     clearTimeout(timeout);
@@ -931,9 +982,15 @@ function AppContent() {
   const [zipping, setZipping] = useState<number | null>(null);
   const zippingRef = useRef(false);
   const pickingRef = useRef(false);
+  /** The single result that has been saved to a folder, so leaving it needs no question. */
+  const keptUriRef = useRef<string | null>(null);
+  /** The result last handed to another app, which may still be reading the file. */
+  const sharedUriRef = useRef<string | null>(null);
   /** What the glass dock blurs on Android: the scrolling screen behind it. */
   const blurTargetRef = useRef<ComponentRef<typeof View> | null>(null);
   const { height: windowHeight } = useWindowDimensions();
+
+  useEffect(clearLeftovers, []);
 
   // Leaving the screen ends any upload still in flight.
   useEffect(() => () => {
@@ -995,43 +1052,65 @@ function AppContent() {
     itemRunRef.current = null;
     const current = batchRef.current;
     if (current) {
-      for (const entry of current.items) if (entry.result) deleteQuietly(entry.result.uri);
+      for (const entry of current.items) if (entry.result) deleteResultQuietly(entry.result.uri);
       if (current.folderUri) deleteFolderQuietly(current.folderUri);
     }
     commitBatch(null);
   };
 
-  /** Back to the start screen, from either the single picture or a batch. */
-  const startOver = () => {
-    if (zippingRef.current) {
-      Alert.alert('Still making the ZIP', 'Wait for the download to finish before leaving.');
-      return;
-    }
-    const leave = () => {
-      runRef.current?.controller.abort();
-      runRef.current = null;
-      discardBatch();
-      setSource(null);
-      setResult(null);
-      setStage('empty');
-      setMarkCount(0);
-      setSavedUri(null);
-      setHolding(false);
-      say('');
-    };
-    const unsaved = batchRef.current?.items.some((item) => item.status === 'cleaned' && !item.saved && !item.zipped);
-    if (unsaved) {
-      Alert.alert('Leave this batch?', 'Cleaned pictures you have not saved will be removed from this device.', [
-        { text: 'Stay', style: 'cancel' },
-        { text: 'Leave', style: 'destructive', onPress: leave },
-      ]);
-      return;
-    }
-    leave();
+  /** Removes the single result's file, unless another app may be reading it; the next launch clears that one. */
+  const dropResult = () => {
+    if (result && sharedUriRef.current !== result.uri) deleteResultQuietly(result.uri);
   };
+
+  /** What leaving the current screen would lose, as a question; null when nothing would be lost. */
+  const lossQuestion = (): { title: string; text: string } | null => {
+    if (batchRunRef.current) return { title: 'Stop and leave?', text: 'The batch is still running. Cleaned pictures you have not saved will be removed from this device.' };
+    if (batchRef.current?.items.some((item) => item.status === 'cleaned' && !item.saved && !item.kept)) {
+      return { title: 'Leave this batch?', text: 'Cleaned pictures you have not saved will be removed from this device.' };
+    }
+    if (result && !saved && keptUriRef.current !== result.uri) return { title: 'Leave without saving?', text: 'The cleaned picture is not saved yet and will be removed from this device.' };
+    return null;
+  };
+
+  /** Runs `leave` at once, or after asking when something would be lost. */
+  const leaveWith = (leave: () => void) => {
+    if (zippingRef.current || folderRef.current || savingRef.current) {
+      Alert.alert('Still saving', 'Wait for your pictures to be saved before leaving.');
+      return;
+    }
+    const question = lossQuestion();
+    if (!question) {
+      leave();
+      return;
+    }
+    Alert.alert(question.title, question.text, [
+      { text: 'Stay', style: 'cancel' },
+      { text: 'Leave', style: 'destructive', onPress: leave },
+    ]);
+  };
+
+  /** Back to the start screen, from either the single picture or a batch. */
+  const startOver = () => leaveWith(() => {
+    runRef.current?.controller.abort();
+    runRef.current = null;
+    discardBatch();
+    dropResult();
+    setSource(null);
+    setResult(null);
+    setStage('empty');
+    setMarkCount(0);
+    setSavedUri(null);
+    setHolding(false);
+    say('');
+  });
+
+  /** Another picture from the result screen: the unsaved one is asked about before the gallery opens. */
+  const pickAnother = () => leaveWith(() => void pickImages());
 
   const openSingle = (image: LocalImage) => {
     discardBatch();
+    dropResult();
     setSource(image);
     setResult(null);
     setMarkCount(0);
@@ -1059,7 +1138,7 @@ function AppContent() {
         note: 'Waiting to be cleaned',
         retry: true,
         saved: false,
-        zipped: false,
+        kept: false,
       })),
       phase: 'ready',
       notice,
@@ -1207,13 +1286,15 @@ function AppContent() {
       const previous = again ? markCount : 0;
       const nextCount = cleanedCount !== null && previous !== null ? previous + cleanedCount : null;
       // A rescan replaces the earlier result, which this app wrote and no longer shows.
-      if (again && result && result.uri !== savedUri) deleteQuietly(result.uri);
+      if (again) dropResult();
       setResult({ ...outcome.image, name: cleanedName((source ?? input).name) });
       setMarkCount(nextCount);
       setShowing('after');
       setStage('complete');
       // The running total sits on the quiet line under this one; the status says what this scan did.
-      say(!again
+      say(outcome.trace
+        ? 'Clean complete, but a trace of the mark may still show. Compare before and after.'
+        : !again
         ? 'Clean complete.'
         : cleanedCount === null
           ? 'Scan complete. More marks were found and removed.'
@@ -1271,7 +1352,7 @@ function AppContent() {
               status: 'cleaned',
               result: outcome.image,
               markCount: outcome.markCount,
-              note: outcome.markCount ? `${plural(outcome.markCount, 'mark')} removed` : 'Cleaned',
+              note: `${outcome.markCount ? `${plural(outcome.markCount, 'mark')} removed` : 'Cleaned'}${outcome.trace ? ', a trace may still show' : ''}`,
             });
           } else {
             patchItem(next.id, {
@@ -1332,6 +1413,22 @@ function AppContent() {
     });
     void runBatch();
   };
+
+  // Android's Back steps back inside the app: it stops a scan, or returns to the start screen, and
+  // only leaves the app from there.
+  const goBackRef = useRef<() => boolean>(() => false);
+  useEffect(() => {
+    goBackRef.current = () => {
+      if (stage === 'cleaning') cancel();
+      else if (source || batch) startOver();
+      else return false;
+      return true;
+    };
+  });
+  useEffect(() => {
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => goBackRef.current());
+    return () => subscription.remove();
+  }, []);
 
   /** Asks once for permission to add photos; true when the app may save. */
   const mayAddPhotos = async () => {
@@ -1395,7 +1492,7 @@ function AppContent() {
     try {
       let folder: Directory;
       try {
-        folder = await Directory.pickDirectoryAsync();
+        folder = await Directory.pickDirectoryAsync(FIRST_FOLDER);
       } catch (error) {
         // Closing the folder picker is not an error worth a message.
         if (!/cancel/i.test(error instanceof Error ? error.message : String(error))) {
@@ -1408,6 +1505,9 @@ function AppContent() {
         try {
           await writeToFolder(folder, image);
           written += 1;
+          const item = batchRef.current?.items.find((entry) => entry.result?.uri === image.uri);
+          if (item) patchItem(item.id, { kept: true });
+          else keptUriRef.current = image.uri;
         } catch {
           // Counted below.
         }
@@ -1417,8 +1517,8 @@ function AppContent() {
         Alert.alert('Could not save', 'This folder does not accept new files. Choose another folder.');
       } else {
         Alert.alert(missed ? 'Partly saved' : 'Saved', missed
-          ? `${plural(written, 'picture')} saved to ${folder.name || 'the folder'}; ${missed} could not be written.`
-          : `${written === 1 ? 'The cleaned picture is' : `${written} cleaned pictures are`} now in ${folder.name || 'the folder you chose'}.`);
+          ? `${plural(written, 'picture')} saved to ${folderLabel(folder)}; ${missed} could not be written.`
+          : `${written === 1 ? 'The cleaned picture is' : `${written} cleaned pictures are`} now in ${folderLabel(folder)}.`);
       }
     } finally {
       folderRef.current = false;
@@ -1435,7 +1535,7 @@ function AppContent() {
     try {
       let folder: Directory;
       try {
-        folder = await Directory.pickDirectoryAsync();
+        folder = await Directory.pickDirectoryAsync(FIRST_FOLDER);
       } catch (error) {
         // Closing the folder picker is not an error worth a message.
         if (!/cancel/i.test(error instanceof Error ? error.message : String(error))) {
@@ -1471,8 +1571,8 @@ function AppContent() {
           output.close();
         }
       }
-      for (const item of items) patchItem(item.id, { zipped: true });
-      Alert.alert('ZIP saved', `${plural(items.length, 'cleaned picture')} saved in ${files.length === 1 ? 'one ZIP' : `${files.length} ZIP files`} in ${folder.name || 'the folder you chose'}.`);
+      for (const item of items) patchItem(item.id, { kept: true });
+      Alert.alert('ZIP saved', `${plural(items.length, 'cleaned picture')} saved in ${files.length === 1 ? 'one ZIP' : `${files.length} ZIP files`} in ${folderLabel(folder)}.`);
     } catch {
       // A half-written archive would look finished but not open, so it is removed.
       for (const file of files) deleteQuietly(file.uri);
@@ -1492,6 +1592,7 @@ function AppContent() {
         Alert.alert('Sharing unavailable', 'This device cannot open the share sheet.');
         return;
       }
+      sharedUriRef.current = result.uri;
       await Sharing.shareAsync(result.uri, { dialogTitle: 'Share cleaned picture', mimeType: 'image/png', UTI: 'public.png' });
     } catch {
       Alert.alert('Could not share', 'The share sheet could not open the cleaned picture. Try again.');
@@ -1664,7 +1765,18 @@ function AppContent() {
         )}
       </View>
       <BlurTargetView ref={blurTargetRef} style={styles.blurTarget}>
-      <ScrollView contentContainerStyle={[styles.scroll, dock && styles.scrollDocked]} showsVerticalScrollIndicator={false}>
+      {/* One list for every screen: a batch can hold hundreds of pictures, and only the rows in view are drawn. */}
+      <FlatList
+        data={batch?.items ?? NO_ITEMS}
+        keyExtractor={(item) => item.id}
+        renderItem={({ item, index }) => (
+          <View style={[styles.listRow, index === 0 && styles.listFirst, index === counts.total - 1 && styles.listLast]}>
+            <BatchRow item={item} />
+          </View>
+        )}
+        contentContainerStyle={[styles.scroll, dock && styles.scrollDocked]}
+        showsVerticalScrollIndicator={false}
+        ListHeaderComponent={<View style={styles.section}>
         {home && (
           <>
             <View style={styles.intro}>
@@ -1770,7 +1882,7 @@ function AppContent() {
                 <ActionButton label="Scan again" icon="refresh-cw" onPress={() => void clean(true)} variant="secondary" accessibilityLabel="Scan the cleaned result again" />
               )}
               {stage !== 'cleaning' && (
-                <ActionButton label={stage === 'complete' ? 'Clean another picture' : 'Choose another picture'} onPress={() => void pickImages()} variant="quiet" />
+                <ActionButton label={stage === 'complete' ? 'Clean another picture' : 'Choose another picture'} onPress={pickAnother} variant="quiet" />
               )}
             </View>
           </View>
@@ -1802,33 +1914,36 @@ function AppContent() {
               <Text style={styles.listTitle}>Pictures</Text>
               {counts.failed > 0 && <Text style={styles.listMeta}>{plural(counts.failed, 'problem')}</Text>}
             </View>
-            <View style={styles.list}>
-              {batch.items.map((item) => <BatchRow key={item.id} item={item} />)}
-            </View>
-
-            {(batch.phase === 'stopped' || batch.phase === 'done') && (
+          </View>
+        )}
+        </View>}
+        ListFooterComponent={<View style={[styles.section, styles.sectionAfter]}>
+        {batch && (batch.phase === 'stopped' || batch.phase === 'done') && (
               <View style={styles.actions}>
                 {counts.cleaned > ZIP_DOWNLOAD_OVER && <ActionButton label={folderSaving ? 'Saving…' : 'Save separately to a folder'} icon="folder" onPress={() => void saveToFolder(cleanedImages)} disabled={folderSaving || zipping !== null} busy={folderSaving} variant="secondary" />}
                 {counts.queued > 0 && <ActionButton label={`Continue with ${plural(counts.queued, 'picture')}`} icon="play" onPress={() => void runBatch()} variant="secondary" />}
                 {counts.retryable > 0 && <ActionButton label={`Try ${plural(counts.retryable, 'failed picture')} again`} icon="rotate-ccw" onPress={retryFailed} variant="secondary" />}
                 <ActionButton label="Start a new batch" onPress={startOver} variant="quiet" />
               </View>
-            )}
-          </View>
         )}
 
         <View style={styles.privacy}>
           <Feather name="shield" size={tokens.icon.sm} color={color.muted} />
           <Text style={styles.privacyText}>
             Pictures are cleaned in memory and not stored on the server. Only edit media you own or may use.{' '}
-            <Text style={styles.privacyLink} accessibilityRole="link" onPress={() => void Linking.openURL(PRIVACY_URL)}>Privacy policy</Text>
+            <Text style={styles.privacyLink} accessibilityRole="link" onPress={openPrivacy}>Privacy policy</Text>
           </Text>
         </View>
-      </ScrollView>
+        </View>}
+      />
       </BlurTargetView>
       {dock && <Dock blurTarget={blurTargetRef}>{dock}</Dock>}
     </SafeAreaView>
   );
+}
+
+function openPrivacy() {
+  Linking.openURL(PRIVACY_URL).catch(() => Alert.alert('Could not open the page', `No browser answered. The policy is at ${PRIVACY_URL}`));
 }
 
 /** How a batch row shows its status, in the current theme's colours. */
@@ -1909,7 +2024,10 @@ const softShadow = {
 return StyleSheet.create({
   safe: { flex: 1, backgroundColor: color.ground },
   blurTarget: { flex: 1, backgroundColor: color.ground },
-  scroll: { paddingHorizontal: space.gutter, paddingTop: space.lg, paddingBottom: space.xxl + space.sm, gap: space.xl },
+  scroll: { paddingHorizontal: space.gutter, paddingTop: space.lg, paddingBottom: space.xxl + space.sm },
+  /** What sits above and below the batch's rows. */
+  section: { gap: space.xl },
+  sectionAfter: { marginTop: space.xl },
   // Room for the floating dock, so the last control never sits under it.
   scrollDocked: { paddingBottom: control.primary + control.dockPad * 2 + space.xxl * 2 + space.xl },
 
@@ -1980,7 +2098,10 @@ return StyleSheet.create({
   listHead: { flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between', paddingHorizontal: space.xs, marginTop: space.xs },
   listTitle: { color: color.ink, fontFamily: font.display, fontSize: size.title, letterSpacing: tracking.title },
   listMeta: { color: color.error, fontFamily: font.body, fontSize: size.label },
-  list: { backgroundColor: color.surface, borderRadius: radius.card, paddingVertical: space.sm, ...softShadow },
+  /** The rows share one card: each carries its colour, the first and last its rounded ends. */
+  listRow: { backgroundColor: color.surface },
+  listFirst: { marginTop: space.lg, paddingTop: space.sm, borderTopLeftRadius: radius.card, borderTopRightRadius: radius.card },
+  listLast: { paddingBottom: space.sm, borderBottomLeftRadius: radius.card, borderBottomRightRadius: radius.card },
   row: { flexDirection: 'row', alignItems: 'center', gap: space.md, paddingHorizontal: space.lg, paddingVertical: space.stack },
   rowThumb: { width: icon.thumb, height: icon.thumb, borderRadius: radius.thumb, backgroundColor: color.sunk },
   rowText: { flex: 1, gap: space.hair },

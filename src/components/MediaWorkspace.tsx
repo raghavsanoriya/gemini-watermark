@@ -53,6 +53,7 @@ export function MediaWorkspace() {
   const [showWarning, setShowWarning] = useState(false);
   const [comparison, setComparison] = useState<'before' | 'after'>('after');
   const [target, setTarget] = useState<'device' | 'server'>('device');
+  const [runningOnServer, setRunningOnServer] = useState(false);
   const [quality, setQuality] = useRepairQuality();
   const serverAvailable = SERVER_MODE && kind === 'image' && !!file && file.size <= SERVER_MAX_UPLOAD_BYTES;
   const useServer = serverAvailable && target === 'server';
@@ -131,10 +132,13 @@ export function MediaWorkspace() {
     setShowWarning(false);
     const controller = new AbortController();
     abortRef.current = controller;
-    setJob({ phase: 'detecting', progress: 0.01, message: 'Starting local detection…' });
+    // A cleaned picture comes back as PNG and can pass the upload limit; it is then scanned here instead.
+    const sendToServer = useServer && sourceFile.size <= SERVER_MAX_UPLOAD_BYTES;
+    setRunningOnServer(sendToServer);
+    setJob({ phase: 'detecting', progress: 0.01, message: sendToServer ? 'Uploading the image…' : 'Starting local detection…' });
 
     try {
-      const processor = useServer
+      const processor = sendToServer
         ? processImageOnServer
         : kind === 'image'
           ? processImage
@@ -169,6 +173,8 @@ export function MediaWorkspace() {
         operation: 'watermark',
         detection: {
           ...processed.detection,
+          // A picture that was uploaded once stays labelled so, even if a later scan ran on this device.
+          decisionTier: isRescan && cleanedOnServer ? 'server' : processed.detection.decisionTier,
           markCount: previousCount + (processed.detection.markCount ?? 1),
         },
         url,
@@ -178,7 +184,7 @@ export function MediaWorkspace() {
       setJob({
         phase: 'complete',
         progress: 1,
-        message: `${kind === 'image' ? 'Gemini mark removal complete.' : 'Your cleaned video is ready.'}${processed.detection.repairMode === 'content-aware-lama' ? ' The best-quality AI fill was used.' : contentAware ? ' A safe local content-aware repair was used.' : ''}${processed.notice ? ` ${processed.notice}` : ''}`,
+        message: `${kind === 'image' ? 'Gemini mark removal complete.' : 'Your cleaned video is ready.'}${processed.detection.repairMode === 'content-aware-lama' ? ' The best-quality AI fill was used.' : contentAware ? ' A safe local content-aware repair was used.' : ''}${processed.detection.traceVisible ? ' A trace of the mark may still show, so compare before and after.' : ''}${processed.notice ? ` ${processed.notice}` : ''}`,
       });
     } catch (error) {
       if (isAbortError(error)) {
@@ -256,7 +262,7 @@ export function MediaWorkspace() {
             )}
             {isRunning && (
               <div className="processing" role="status" aria-live="polite">
-                <span /><b>{useServer ? 'Cleaning on the server…' : job.phase === 'encoding' ? 'Encoding locally…' : 'Cleaning locally…'}</b><small>{job.message}</small>
+                <span /><b>{runningOnServer ? 'Cleaning on the server…' : job.phase === 'encoding' ? 'Encoding locally…' : 'Cleaning locally…'}</b><small>{job.message}</small>
                 <div className="progress-track"><i style={{ transform: `scaleX(${job.progress})` }} /></div>
                 <em>{Math.round(job.progress * 100)}%</em>
                 <button className="cancel-btn" onClick={() => abortRef.current?.abort()}><Square size={12} /> Cancel</button>

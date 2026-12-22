@@ -17,6 +17,7 @@ interface WorkerSuccess {
     repairSafety?: WatermarkDetection['repairSafety'];
     qualityStatus?: string | null;
     qualityWarning?: string | null;
+    traceVisible?: boolean;
     markCount?: number;
     positions?: WatermarkDetection['positions'];
   };
@@ -146,6 +147,7 @@ export async function processImage(input: File, options: ProcessorOptions): Prom
       repairSafety: output.meta.repairSafety,
       qualityStatus: output.meta.qualityStatus,
       qualityWarning: output.meta.qualityWarning,
+      traceVisible: output.meta.traceVisible,
     },
     ...(quality === 'best' && output.lamaError ? { notice: `The best-quality model could not be used (${output.lamaError}), so the standard AI fill was used.` } : {}),
   };

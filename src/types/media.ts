@@ -52,6 +52,8 @@ export interface WatermarkDetection {
   repairSafety?: RepairSafetyOutcome | null;
   qualityStatus?: string | null;
   qualityWarning?: string | null;
+  /** Part of the mark may still show in the result. */
+  traceVisible?: boolean;
 }
 
 export interface MetadataOutcome {

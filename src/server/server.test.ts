@@ -1,8 +1,8 @@
 import sharp from 'sharp';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanUploadedImage, MAX_INPUT_PIXELS } from './clean';
 import { serverConfig } from './config';
-import { HttpError } from './http';
+import { handle, HttpError } from './http';
 import { createCleanQueue } from './queue';
 import { positiveNumber } from './config';
 import { clientAddress, rateLimitEntryCount, resetRateLimitsForTests, takeRateLimit } from './rate-limit';
@@ -195,6 +195,22 @@ describe('server settings', () => {
     expect(positiveNumber(undefined, 4)).toBe(4);
     for (const bad of ['', '0', '-1', 'abc', '4MB', 'Infinity']) expect(positiveNumber(bad, 4)).toBe(4);
     expect(positiveNumber('2.5', 4)).toBe(2.5);
+  });
+});
+
+describe('route errors', () => {
+  it('answers quietly when the caller has hung up, and with 500 for a real fault', async () => {
+    const gone = new AbortController();
+    gone.abort(new Error('ResponseAborted'));
+    const route = handle(async (request: Request) => {
+      request.signal.throwIfAborted();
+      throw new Error('broken');
+    });
+    expect((await route(new Request('http://x/', { signal: gone.signal }))).status).toBe(499);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    expect((await route(new Request('http://x/'))).status).toBe(500);
+    expect(log).toHaveBeenCalledOnce();
+    log.mockRestore();
   });
 });
 

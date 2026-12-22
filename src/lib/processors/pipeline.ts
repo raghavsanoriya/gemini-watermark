@@ -15,13 +15,20 @@ import type { RepairQuality } from '@/types/media';
 const TINY_MARK_SIZE = 18;
 /** The sizes Gemini stamps its sparkle at (0.5K/1K pictures and 2K/4K pictures). */
 const GEMINI_MARK_SIZES = new Set([48, 96]);
+/** Every size the catalog has an entry for, the smaller new mark included. */
+const CATALOG_SIZES = [36, 48, 96];
 /** A corner match this strong in both shape and outline is a real mark, not a look-alike. */
 const CLEAR_MARK_SCORE = 0.9;
 const CLEAR_MARK_EDGE = 0.5;
 
-/** An unmistakable standard-size Gemini mark where Gemini places it, safe to remove without the catalog. */
-function isClearStandardMark(image: { width: number; height: number }, match: TemplateMatch): boolean {
-  return GEMINI_MARK_SIZES.has(match.position.width)
+/**
+ * An unmistakable Gemini mark where Gemini places it, safe to remove without the catalog. Either a
+ * standard size, or clearly another one: a resized picture's mark, which the catalog has no entry
+ * for and can spend 15 s relocating. A few pixels off a standard size, the catalog knows better.
+ */
+function isClearMark(image: { width: number; height: number }, match: TemplateMatch): boolean {
+  const { width } = match.position;
+  return (GEMINI_MARK_SIZES.has(width) || CATALOG_SIZES.every((size) => Math.abs(size - width) > 3))
     && match.score >= CLEAR_MARK_SCORE
     && match.edgeScore >= CLEAR_MARK_EDGE
     && isGeminiPlacement(image.width, image.height, match.position);
@@ -31,12 +38,14 @@ import {
   isGeminiPlacement,
   locateMarkAboveBar,
   locateMarkAnywhereByTemplate,
-  locateMarkByTemplate,
+  locateMarkInFrames,
   markScore,
   outlineResidual,
   OUTLINE_RESIDUAL_SCORE,
   refineRemovalGain,
   removeMarkAt,
+  searchCorner,
+  traceLeft,
   type TemplateMatch,
 } from './template-search';
 
@@ -60,6 +69,41 @@ export interface CleanImageOptions {
   lamaSessionFactory?: LamaSessionFactory;
   /** Called when the LaMa repair fails to load or run (MI-GAN is tried next). */
   onLamaError?: (error: unknown) => void;
+  /** Stops the work between stages once aborted, so an abandoned request does not hold up the next one. */
+  signal?: AbortSignal;
+  /**
+   * Time after which no further slow search is started. The work already done is kept: a mark that
+   * was found is still removed, and a picture without one is reported as such.
+   */
+  budgetMs?: number;
+}
+
+/**
+ * A mark whose edges keep this share of their strength after removal, light or dark, is still plain to
+ * see. Measured on 190 removals: the visibly poor ones reach 0.7-1.9, good ones stay under 0.36.
+ */
+const VISIBLE_TRACE = 0.5;
+
+/** Whether part of a removed mark, or a dark ghost of it, may still show in the result. */
+export function isTraceVisible(meta: unknown): boolean {
+  const { traceLeft: left } = meta as { traceLeft?: number };
+  return typeof left === 'number' && Math.abs(left) >= VISIBLE_TRACE;
+}
+
+/** What a caller can ask between stages: whether to stop, and whether there is time for another search. */
+interface Clock { checkpoint: () => Promise<void>; timeLeft: () => boolean }
+
+function startClock({ signal, budgetMs = Infinity }: CleanImageOptions): Clock {
+  const started = performance.now();
+  return {
+    checkpoint: async () => {
+      if (!signal) return;
+      // The stages are long and synchronous; an abort only arrives when the event loop gets a turn.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      signal.throwIfAborted();
+    },
+    timeLeft: () => performance.now() - started < budgetMs,
+  };
 }
 
 const MAX_MARKS_PER_IMAGE = 4;
@@ -90,8 +134,9 @@ function overlapsKnownMark(position: Position, known: Position[]): boolean {
  */
 async function cleanOneMark(
   input: PixelImageData,
-  options: CleanImageOptions = {},
-  followUp = false,
+  options: CleanImageOptions,
+  clock: Clock,
+  followUp: boolean,
 ): Promise<ImageDataRemovalResult> {
   const original = { width: input.width, height: input.height, data: new Uint8ClampedArray(input.data) };
   const copy = (): PixelImageData => ({ width: original.width, height: original.height, data: new Uint8ClampedArray(original.data) });
@@ -100,21 +145,21 @@ async function cleanOneMark(
     aggressiveLocatedFallback: true,
     locatedAggressiveRemoval: true,
   });
-  // The free corner search runs at most once, and the wider searches only if it finds no clear mark.
-  let cornerSearched: TemplateMatch | null | undefined;
-  const cornerSearch = async () => {
-    if (cornerSearched === undefined) cornerSearched = await locateMarkByTemplate(original);
-    return cornerSearched;
-  };
+  // The wider searches only run if the corner search finds no clear mark.
+  const cornerFound = await searchCorner(original);
+  /** A sparkle drawn in the picture sits in the corner: the catalog would only find that one. */
+  const drawnStar = cornerFound?.drawn ?? false;
+  const corner = drawnStar ? null : cornerFound?.match ?? null;
   let searched: TemplateMatch | null | undefined;
   const search = async () => {
     if (searched !== undefined) return searched;
-    const corner = await cornerSearch();
-    if (corner && !corner.alphaMap) return (searched = corner);
-    // A phone screenshot: the picture's own corner sits above a flat bar. A clear mark there or
-    // anywhere else comes before a faint match (one accepted on placement and edge evidence).
-    const aboveBar = await locateMarkAboveBar(original);
-    searched = (aboveBar && !aboveBar.alphaMap ? aboveBar : await locateMarkAnywhereByTemplate(original)) ?? corner ?? aboveBar;
+    // A screenshot shows the picture above a flat bar, or framed by an app's own buttons and text.
+    // Its own corner is searched before the whole image, where a mark must be near-perfect to count.
+    searched = corner ?? await locateMarkAboveBar(original) ?? await locateMarkInFrames(original);
+    if (!searched) {
+      await clock.checkpoint();
+      searched = await locateMarkAnywhereByTemplate(original);
+    }
     return searched;
   };
 
@@ -161,17 +206,19 @@ async function cleanOneMark(
   // textured 1K photo, where it relocates its small anchor. Anything less clear-cut, including the
   // newer 2K mark shape the search does not know, still goes to the catalog.
   let found: Located | null = null;
-  const corner = await cornerSearch();
-  if (corner && isClearStandardMark(original, corner)) found = await fromSearch(corner);
+  if (corner && isClearMark(original, corner)) found = await fromSearch(corner);
   // Then the catalog's known offsets, the panorama layout, the free search, and only then the
   // library's adaptive search, which costs several seconds on a large photo and is rarely the one
   // that finds a mark the corner search missed.
   let last: ImageDataRemovalResult | null = null;
-  if (!found) {
+  await clock.checkpoint();
+  if (!found && !drawnStar) {
     const quick = runCatalog('never');
     last = quick;
+    await clock.checkpoint();
     found = await acceptCatalog(quick);
     if (!found) {
+      await clock.checkpoint();
       const panorama = tryPanoramaImageFallback(copy(), removeWatermarkFromImageDataSync);
       if (panorama && (!panorama.meta.position || await hasMarkEvidence(original, panorama.meta.position))) {
         found = { located: { imageData: copy(), meta: { ...quick.meta, applied: false } as typeof quick.meta }, result: panorama };
@@ -182,14 +229,15 @@ async function cleanOneMark(
   // A follow-up pass looks for another mark (collages) in an already-cleaned picture. The adaptive
   // search costs 2-7 s there and, after the catalog, corner and full-picture searches all came up
   // empty, it has not found one; the first pass still runs it.
-  if (!found && !followUp) {
+  if (!found && !followUp && !drawnStar && clock.timeLeft()) {
+    await clock.checkpoint();
     last = runCatalog('auto');
     found = await acceptCatalog(last);
   }
   // Built only when nothing was found: a full-size copy is ~4 bytes per pixel of memory.
   if (!found) {
-    // The catalog always ran when nothing was found, so `last` is set here.
-    const meta = last!.meta;
+    // The catalog ran unless the corner holds a star drawn in the picture.
+    const meta = last?.meta ?? { applied: false, skipReason: 'no-mark-evidence', position: null, size: null, source: 'skipped', decisionTier: null } as unknown as ImageDataRemovalResult['meta'];
     return {
       imageData: copy(),
       meta: meta.applied
@@ -197,6 +245,7 @@ async function cleanOneMark(
         : meta,
     };
   }
+  await clock.checkpoint();
   // A removal at the wrong opacity leaves a light or dark sparkle; redo it at the gain that clears it.
   const refined = await refineRemovalGain(original, found.located);
   if (refined !== found.located) found = { located: refined, result: repairDetectedResidual(original, refined) };
@@ -265,14 +314,21 @@ export async function cleanImageData(
   let lastApplied: ImageDataRemovalResult | null = null;
   let lastAttempt: ImageDataRemovalResult | null = null;
   const positions: Position[] = [];
+  const clock = startClock(options);
+  let trace = 0;
 
   for (let pass = 0; pass < MAX_MARKS_PER_IMAGE; pass += 1) {
-    const result = await cleanOneMark(current, options, pass > 0);
+    // The first mark is always looked for; more are only looked for while there is time.
+    if (pass > 0 && !clock.timeLeft()) break;
+    await clock.checkpoint();
+    const result = await cleanOneMark(current, options, clock, pass > 0);
     lastAttempt = result;
     const position = result.meta.position;
     if (!result.meta.applied || !position || overlapsKnownMark(position, positions)) break;
 
     positions.push(position);
+    const left = await traceLeft(current, result.imageData, position);
+    if (Math.abs(left) > Math.abs(trace)) trace = left;
     current = {
       width: result.imageData.width,
       height: result.imageData.height,
@@ -288,6 +344,7 @@ export async function cleanImageData(
       ...lastApplied.meta,
       markCount: positions.length,
       positions,
+      traceLeft: Math.round(trace * 100) / 100,
     } as typeof lastApplied.meta,
   };
 }
