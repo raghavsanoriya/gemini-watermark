@@ -29,6 +29,7 @@ function isClearStandardMark(image: { width: number; height: number }, match: Te
 import {
   hasMarkEvidence,
   isGeminiPlacement,
+  locateMarkAboveBar,
   locateMarkAnywhereByTemplate,
   locateMarkByTemplate,
   markScore,
@@ -99,7 +100,7 @@ async function cleanOneMark(
     aggressiveLocatedFallback: true,
     locatedAggressiveRemoval: true,
   });
-  // The free corner search runs at most once, and the full-picture search only if it misses.
+  // The free corner search runs at most once, and the wider searches only if it finds no clear mark.
   let cornerSearched: TemplateMatch | null | undefined;
   const cornerSearch = async () => {
     if (cornerSearched === undefined) cornerSearched = await locateMarkByTemplate(original);
@@ -108,7 +109,12 @@ async function cleanOneMark(
   let searched: TemplateMatch | null | undefined;
   const search = async () => {
     if (searched !== undefined) return searched;
-    searched = (await cornerSearch()) ?? await locateMarkAnywhereByTemplate(original);
+    const corner = await cornerSearch();
+    if (corner && !corner.alphaMap) return (searched = corner);
+    // A phone screenshot: the picture's own corner sits above a flat bar. A clear mark there or
+    // anywhere else comes before a faint match (one accepted on placement and edge evidence).
+    const aboveBar = await locateMarkAboveBar(original);
+    searched = (aboveBar && !aboveBar.alphaMap ? aboveBar : await locateMarkAnywhereByTemplate(original)) ?? corner ?? aboveBar;
     return searched;
   };
 
@@ -129,7 +135,9 @@ async function cleanOneMark(
   const acceptCatalog = async (found: ImageDataRemovalResult): Promise<Located | null> => {
     const box = found.meta.position;
     if (!found.meta.applied) return null;
-    if (box && !(await hasMarkEvidence(original, box))) return null;
+    // Judged against the alpha map the catalog found it with (the newer mark and its outline forms).
+    const variant = (found.meta as { config?: { alphaVariant?: string } | null }).config?.alphaVariant;
+    if (box && !(await hasMarkEvidence(original, box, variant))) return null;
     const match = box ? await search() : null;
     const disagree = !!match && !!box && (
       overlap(box, match.position) < 0.5
@@ -141,7 +149,7 @@ async function cleanOneMark(
       || (!GEMINI_MARK_SIZES.has(box.width) && box.width !== match.position.width)
     );
     if (disagree && match && box
-      && match.score > (await markScore(original, box)) + 0.05) {
+      && match.score > (await markScore(original, box, variant)) + 0.05) {
       const better = await fromSearch(match);
       if (better) return better;
     }

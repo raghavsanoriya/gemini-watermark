@@ -21,7 +21,7 @@
     "release:check": "npm run lint && npm run typecheck && npm test && npm run test:removal"
   },
   "dependencies": {
-    "@pilio/gemini-watermark-remover": "1.0.41",
+    "@pilio/gemini-watermark-remover": "1.0.48",
     "@zip.js/zip.js": "2.10.0",
     "heic2any": "0.0.4",
     "lucide-react": "0.542.0",
